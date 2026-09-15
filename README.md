@@ -15,6 +15,7 @@ LangChain 学习示例项目。基于 LangChain 1.x，通过 Anthropic 兼容端
 | **结构化输出** | `ToolStrategy` + Pydantic schema，`result["structured_response"]` 直接是 schema 实例；`verify_rag_sources()` 后校验引用来源不被模型伪造 |
 | **检索防注入** | `search_docs` 输出用 XML 分隔符 + 转义包住不可信正文，护栏条款写在 system prompt；结构化来源清单走 `ToolMessage.artifact` |
 | **流式输出** | 同时订阅 `messages` / `custom` / `updates` / `values` / `events` 五种 stream_mode |
+| **HTTP/SSE 服务化** | `service/` + `run_server.py`：同一份 `build_agent()` 包成 FastAPI 接口（含自带调试页）。SSE 逐 token 下发 + `POST /resume` 承接 HITL；身份只从 header 解析（admin 需白名单、跨用户 thread 一律 403）；`max_concurrency=1` 串行化 + 断连真取消 worker 线程 |
 
 > 记忆默认持久化到 SQLite（`data/`，已 gitignore），**进程重启不丢**。想退回内存态：
 > `AGENT_MEMORY_BACKEND=memory`。多实例生产部署建议换 PostgresSaver / PostgresStore（见文末「生产化」）。
@@ -204,6 +205,15 @@ mineLangChain/
 │       ├── hybrid_retriever.py  # dense + sparse → RRF 融合（自研，可单测）
 │       └── acl.py               # 多租户过滤：visible_docs / ACLRetriever（fail-closed）
 ├── main.py                      # 入口：流式多轮对话（订阅五种 stream_mode）
+├── run_server.py                # 入口：把 agent 起成 HTTP/SSE 服务（uvicorn + argparse）
+├── service/                     ← HTTP 服务层（FastAPI；不引入第二套装配逻辑）
+│   ├── app.py                   # 应用工厂 create_app(cfg, agent=)：路由 + lifespan + CORS
+│   ├── runner.py                # AgentRunner：同步 stream → 异步事件流（闸门/取消/异常兜底）
+│   ├── auth.py                  # header → UserContext（admin 白名单 / thread 归属校验）
+│   ├── schemas.py               # 请求/响应模型（请求体**不含任何身份字段**）
+│   ├── events.py                # SSE 事件词汇表 + 序列化 + 正文 clip
+│   ├── config.py                # AGENT_SERVICE_* 环境变量 → ServiceConfig
+│   └── static/index.html        # 零依赖调试页（原生 JS 读 SSE + HITL 按钮 + 内置 Markdown 渲染）
 ├── demos/                       # 一键演示脚本（推荐从这里起步）
 │   ├── long_conversation.py     # 假长对话，自动触发 SummarizationMiddleware
 │   ├── ingest_obsidian_notes.py # 把 Obsidian 笔记灌进 Chroma
@@ -218,7 +228,8 @@ mineLangChain/
 │   ├── test_identity.py         # UserContext / thread_id / 命名空间隔离 / 后端选择
 │   ├── test_persistence.py      # sqlite 持久化：新连接读回 / 用户隔离 / 不撞锁
 │   ├── test_structured.py       # schema 校验 / ToolStrategy / verify_rag_sources
-│   └── test_summarization.py    # 摘要中间件工厂：参数覆盖 / 模型选择
+│   ├── test_summarization.py    # 摘要中间件工厂：参数覆盖 / 模型选择
+│   └── test_service.py          # 服务层：身份不可越权 / 断连真取消 / 失败不静默 200 / SSE 契约
 ├── data/                        # 本地持久化目录（gitignore，不上传）
 │   ├── chroma_db/               # 向量库
 │   ├── bm25_index.pkl / .sha1 / .pkl.hmac   # BM25 索引 + 漂移校验 + 完整性签名
@@ -229,6 +240,7 @@ mineLangChain/
 ```
 
 `main.py` 只 `from agent import bootstrap, build_agent`，agent 包的内部细节对入口透明。
+`service/` 同理：它只换一种「谁来驱动 `agent.stream()`」的方式，装配逻辑仍是 `builder.py` 那一份。
 
 ### 入口脚本必须先 bootstrap
 
@@ -361,8 +373,8 @@ artifact = {
 ## 九、运行测试
 
 ```bash
-uv sync                          # 装 dev 依赖（pytest）
-uv run pytest tests/ -q          # 106 个测试，全绿；离线可跑（mock 掉模型/网络，记忆走内存后端）
+uv sync                          # 装 dev 依赖（pytest + httpx）
+uv run pytest tests/ -q          # 160 个测试，全绿；离线可跑（mock 掉模型/网络，记忆走内存后端）
 ```
 
 > 唯一例外：`tests/test_embeddings.py` 会真的加载一次 bge 模型（首次约 93MB），需要机器能访问 HF Hub 或已缓存。
@@ -370,6 +382,10 @@ uv run pytest tests/ -q          # 106 个测试，全绿；离线可跑（mock 
 > 测试**不读 `.env`**：`tests/conftest.py` 自己把 `AGENT_MEMORY_BACKEND=memory`、`HF_HOME`、
 > 以及一个占位的 `ANTHROPIC_API_KEY` 固定下来（`build_llm()` 只校验非空、不发请求），
 > 所以在没配过 key 的 CI 上也能跑。
+>
+> `tests/test_service.py` 走 `create_app(cfg, agent=FakeAgent())` 注入点，**完全离线**：
+> 服务层要验的东西（身份、取消、失败传播、事件契约）跟模型无关，没必要为此拉 torch、
+> 等 embedding、烧 API 额度。这也是 `create_app` 把 `agent` 做成关键字参数的唯一原因。
 
 ## 十、配置（.env）
 
@@ -406,6 +422,19 @@ AGENT_LOG_LEVEL=INFO                           # DEBUG/INFO/WARNING/ERROR
 AGENT_MEMORY_BACKEND=sqlite                    # 改 memory 退回内存态（测试/CI）
 # AGENT_MEMORY_DB=                             # checkpointer 的 sqlite 路径
 # AGENT_MEMORY_STORE_DB=                       # store 的 sqlite 路径（与上面分开，避锁争用）
+
+# —— 可选：HTTP/SSE 服务层（只在跑 run_server.py / uvicorn 时被读，见「十二、服务层」）——
+# AGENT_SERVICE_HOST=127.0.0.1                 # 改成 0.0.0.0 前请先开 token 鉴权
+# AGENT_SERVICE_PORT=8000
+# AGENT_SERVICE_MAX_CONCURRENCY=1              # 同步 SqliteSaver 下只能是 1（见下）
+# AGENT_SERVICE_QUEUE_TIMEOUT=60               # 抢并发闸门的排队超时（秒）
+# AGENT_SERVICE_CANCEL_GRACE_SECONDS=30        # 客户端断开后等 worker 线程收尾的上限
+# AGENT_SERVICE_AUTH_MODE=dev                  # dev（只适合本机）| token
+# AGENT_SERVICE_TOKEN=                         # token 模式的 Bearer 值（开了 token 就必填）
+# AGENT_SERVICE_ADMIN_USER_IDS=                # 允许持有 admin 角色的 user 白名单（逗号分隔）
+# AGENT_SERVICE_CORS_ORIGINS=*                 # 对外部署请收敛成具体域名
+# AGENT_SERVICE_DEFAULT_USER_ID=local-dev      # dev 模式下没带 X-User-Id 时的兜底身份
+# AGENT_SERVICE_CLIP_CHARS=2000                # 事件正文截断长度
 ```
 
 > 聊天走 `ANTHROPIC_BASE_URL` 指定的 Anthropic 兼容端点（例：minimax 代理）。embedding 用本地 HuggingFace 模型，**不再需要** embedding 用的远端 API key。若 `ANTHROPIC_BASE_URL` 留空则走官方 Anthropic API。
@@ -432,7 +461,178 @@ uv run python main.py
 
 # 路线 C：想看结构化输出 + 引用校验
 uv run python demos/structured_output.py
+
+# 路线 D：想把它当服务用（HTTP + SSE，自带调试页面）
+uv run python run_server.py                    # 默认 127.0.0.1:8000
+# 浏览器打开 http://127.0.0.1:8000/            # 原生 JS 调试页，无构建步骤
+# 接口文档 http://127.0.0.1:8000/docs
 ```
+
+## 十二、服务层（HTTP / SSE）
+
+`service/` 把同一个 `build_agent()` 包成 HTTP 服务，给浏览器/脚本/评测用。它与 `main.py`
+是**并列的两个入口**，不是第二套装配：中间件、RAG、记忆、prompt 全都还是 `builder.py` 那一份。
+唯一的区别是「谁来驱动 `agent.stream()`」，以及 HITL 从 `input()` 换成「下发 `interrupt` 事件 +
+`POST /resume` 回填」。
+
+```bash
+uv run python run_server.py --host 127.0.0.1 --port 8000 --log-level DEBUG
+uv run uvicorn service:create_app --factory --host 127.0.0.1 --port 8000   # 等价写法
+```
+
+### 路由
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/health` | 就绪探针。**未构建完返回 503**（embedding 加载要几十秒，编排侧要「等」不是「放流量」） |
+| `GET` | `/` | 自带调试页面（`service/static/index.html`，零依赖原生 JS，assistant 气泡按 Markdown 渲染） |
+| `POST` | `/run/stream` | 流式对话，返回 SSE |
+| `POST` | `/run` | 非流式对话，返回聚合 JSON；**失败返回 500 + JSON 体** |
+| `POST` | `/resume` | 回填 HITL 决策，恢复被中断的会话（SSE） |
+| `GET` | `/threads/{thread_id}` | 会话当前状态 + 待审批中断（也是「记忆真落库了吗」的验证入口） |
+| `GET` | `/threads/{thread_id}/history` | checkpoint 历史（观测摘要中间件：某步后 `message_count` 突降 = 压缩了） |
+| `DELETE` | `/threads/{thread_id}` | 删短期记忆。checkpointer 不支持时**明确回 501** |
+
+### SSE 事件词汇表（前端唯一契约）
+
+定义在 `service/events.py` 的 `EVENT_TYPES`，每帧带自增 `id:`（断线重连可回传 `Last-Event-ID`）：
+
+| 事件 | data | 何时出现 |
+|---|---|---|
+| `run_started` | `{run_id, thread_id, user_id, role, modes, debug_stream}` | 第一帧 |
+| `token` | `{text}`（debug 时附 `model` / `node`） | 模型逐 token |
+| `tool_call` | `{id, name, args}` | 模型发起工具调用 |
+| `tool_progress` | `{data}` | 工具内 `get_stream_writer()` 推的 custom 事件（`slow_lookup` 的进度） |
+| `tool_result` | `{name, sources, count, text}` | 工具返回；`search_docs` 带 artifact 里的引用来源 |
+| `state_update` | `{node, ...}` | **仅** `debug_stream=true` |
+| `interrupt` | `{action_requests, review_configs}` | HITL 暂停，等 `POST /resume` |
+| `final` | `{answer, tools_used, sources, interrupted, action_requests, cancelled, turn_count, next, thread_id, run_id}` | 收尾 |
+| `error` | `{detail, error_type}` | `detail` 是脱敏后的一行文案，堆栈只进服务端日志 |
+| `done` | `{}` | 最后一帧（正常/出错都有；前端靠它停止转圈） |
+
+`stream_mode` 的订阅策略：基础只订 `messages / custom / updates`；`values`（每节点全量快照）
+只在 `debug_stream=true` 时订；`events`（底层图事件）任何情况下都不下发 —— 太吵、体积大。
+
+> **流式与非流式共用同一个事件核心。** `AgentRunner.iter_events()` 产出的是结构化的
+> `(name, dict)`，SSE 文本只在 `stream_turn()` 里序列化一次；`run_once()` 直接聚合这些元组。
+> 曾有一版让 `/run` 把自己产出的 SSE 文本再按行解析回来，结果 `error` 帧被忽略 ——
+> agent 失败时 `/run` 返回 `200 {"content": ""}`，脚本和 `evals/` 全判通过。回归断言在
+> `tests/test_service.py::test_run_surfaces_failure_as_500_without_leaking_details`。
+
+### 调试页的 Markdown 渲染
+
+模型输出基本都带 markdown，直接 `textContent` 贴上去会看到满屏的 `##` 和 `| --- |`。
+`index.html` 里内置了一个小渲染器（`renderMarkdown()`），只给 **assistant 气泡**用，
+用户/系统/错误/工具行仍是纯文本：
+
+- **不引第三方 CDN**（`marked` / `DOMPurify` 都不用）。理由不是洁癖：这台机器实测连不上外网
+  （见上面 `HF_HUB_OFFLINE` 那条），走 CDN 的话离线打开页面会**静默退化成纯文本**，
+  比丑更难查。要换库请把依赖 vendor 到 `service/static/` 下 —— `test_index_serves_debug_page`
+  会拦住带 `<script src=` 的写法。
+- **先整体转义、再做 markdown 变换**。模型输出里的 `<script>` / `onerror=` / `javascript:` 链接
+  只会变成字面文本（实测注入节点数 = 0），从构造上杜绝 XSS，不需要额外的 sanitizer。
+  代价是块标记要认 `&gt;` 而不是 `>`（引用块那里容易踩）。改这个顺序等于关掉唯一的屏障，
+  所以测试里也断言了 `esc(text).split` 这一行。
+- 支持围栏代码块（带语言标签）、行内码、粗体/斜体/删除线、标题、有序/无序/嵌套列表、
+  表格（含 `:---:` 对齐）、引用、分隔线、`[文字](链接)`。不支持 HTML 内嵌、图片、脚注。
+- **流式下累加原始文本（`el._raw`），每帧从 `_raw` 整段重渲染**，用 `requestAnimationFrame`
+  节流。不能逐 token 拼 `innerHTML` —— token 会把 `**` 拆成两半。收尾（`final` 与 `finally`）
+  会再直刷一次，因为后台标签页里 rAF 不触发。
+- 顶栏 `markdown` 复选框可整体关掉渲染回纯文本；鼠标悬在气泡上还有单个气泡的「原文」切换。
+
+### 身份与鉴权的三条铁律
+
+`user_id` / `thread_id` / `role` 三维隔离（见「多租户 RAG 隔离」），到了 HTTP 边界必须守住：
+
+1. **身份只从 header 出，请求体一律不参与。** `ChatRequest` 里故意没有 `user_id` / `role` /
+   `thread_id` 字段 —— 曾有，且路由用 `body.user_id or identity.user_id` 合并，于是任何客户端
+   都能在 body 里冒充他人（实测通过：header 写 `alice`、body 写 `mallory`，agent 拿到 `mallory`）。
+   客户端只给 `session_id`，`thread_id` 由服务端用**鉴权后的** `user_id` 拼成 `<user_id>:<session>`，
+   于是它在结构上就不可能指向别人的会话。
+2. **`admin` 需要白名单。** `X-Role: admin` 必须在 `AGENT_SERVICE_ADMIN_USER_IDS` 内才生效，
+   否则降为 `user` 并打 WARNING。`admin` 在 `acl.py` 里放行全集，越权的成本应该是
+   「配置一个真 admin 身份」，而不是「在 header 里换个写法」。
+3. **操作已有 thread 必须校验归属。** `/resume`、`GET|DELETE /threads/{id}` 都走
+   `context_for_thread()`，前缀不是 `<当前 user_id>:` 就 **403**。不校验的话除了能读别人的对话，
+   还会造出「`user_id` 与 `thread_id` 不匹配」的 `UserContext`：短期记忆读别人的 thread、
+   长期记忆写进自己的命名空间、ACL 按自己的 role 过滤 —— 三个维度错位，静默污染两个租户。
+
+两种模式：`dev`（身份取 `X-User-Id` / `X-Role`，客户端说是谁就是谁，**只适合本机/内网**）、
+`token`（必须带 `Authorization: Bearer <AGENT_SERVICE_TOKEN>`，比对用 `hmac.compare_digest`）。
+接真实用户体系（OAuth / JWT / 网关头签名）时只改 `service/auth.py` 的 `resolve_identity()` 一处。
+`auth_mode` 拼错会在**启动时**就抛 `RuntimeError`，不等第一个请求进来才 500。
+
+### 并发与取消（最容易做错的一段）
+
+`agent.stream()` 是**同步**生成器，只能在 worker 线程跑。由此派生三条约束，`runner.py` 的
+模块 docstring 里有完整版：
+
+1. **ContextVar 必须在 worker 线程内 set/reset。** RAG 的 ACL 读 ContextVar；放进 FastAPI 依赖里
+   就设到事件循环线程去了，worker 取不到 → ACL fail-closed → `search_docs` **永远 0 命中且不报错**。
+   回归断言：`test_identity_contextvar_is_visible_inside_worker_thread`。
+2. **闸门放闸必须发生在 worker 真的停了之后。** 客户端断开时 starlette 只会关掉 async generator；
+   若 `finally` 里只 `release()` 而不通知 worker，就会出现「槽已让出、旧 run 还在跑」—— 实测过
+   两个 `agent.stream()` 同时压在一条 sqlite 连接上，`max_concurrency=1` 形同虚设。现在的做法是
+   `threading.Event` 通知 worker 在**事件之间** break，并 `await` 到有界宽限期
+   （`AGENT_SERVICE_CANCEL_GRACE_SECONDS`）为止。取消粒度就是「事件之间」：正在 `sleep` 的工具
+   那一步无法抢占，会跑完。
+3. **跨线程入队只能走 `loop.call_soon_threadsafe`**，连结束哨兵也不例外（`asyncio.Queue` 不是
+   线程安全的）；否则等待中的 getter 可能永远不被唤醒 —— 消费者 hang 死 + 闸门不释放 =
+   并发 1 时整个服务卡住。
+
+回归断言：`test_gate_serializes_concurrent_runs`（`max_active == 1`）、
+`test_client_disconnect_stops_worker_thread`（断连后 worker 停止产事件）。
+
+### 已知边界
+
+- **agent 在后台线程构建，端口立刻监听。** uvicorn 是「lifespan startup 跑完之后才 bind 端口」的
+  （实测：`build_agent()` 卡在 HF 网络重试的那三分钟里，端口一直没在监听），所以**不能**在 lifespan
+  里同步构建 —— 那样 `/health` 连 503 都发不出去，客户端只拿到 connection refused，编排侧
+  区分不了「正在加载」和「进程挂了」。现在构建期间 `/health`、`/run`、`/threads/*` 一律 503
+  （`detail` 区分「正在构建中」与「构建失败（<异常类名>）」），构建完成自动转 200；
+  调试页会轮询到就绪为止。构建失败**不重试**（缺 key / 缓存不在这类问题重试只会刷日志）。
+  回归断言：`test_health_is_503_while_agent_is_building_and_200_after`。
+- **模型已缓存时可设 `HF_HUB_OFFLINE=1` 提速启动。** `sentence-transformers` 加载 bge 时会对
+  `huggingface.co` 发 HEAD 校验；机器不能出网时它会重试 5 次、每次几十秒（实测启动被拖到
+  三分钟以上），而模型其实就在 `.huggingface/hub/` 里。确认缓存已存在后用
+  `HF_HUB_OFFLINE=1 uv run python run_server.py` 直接跳过联网校验。
+- **只能单 worker（`--workers 1`）。** agent 是进程内编译的：checkpointer/store 双检锁单例 +
+  BM25 内存索引 + torch。多 worker = 多份 sqlite 连接（每份几百 MB）且并发写会撞锁。
+- **`max_concurrency` 默认 1。** 后端是同步 `SqliteSaver` / `SqliteStore` 且全进程共用一条连接，
+  两个请求同时开显式事务会撞 `cannot start a transaction within a transaction`。要调大先换
+  `AsyncSqliteSaver` / `PostgresSaver`（见「生产化」）；`ServiceConfig.validate()` 会在你跳步时打 WARNING。
+- **CORS 的 `allow_credentials=False` 是有意的。** 身份走 header 不走 cookie，用不上凭证；
+  开着它 + 通配 origin，Starlette 会**回显任意 Origin** 并带 `Access-Control-Allow-Credentials: true`
+  （实测过），等于允许任何网页跨源调用本服务。对外部署请把 `AGENT_SERVICE_CORS_ORIGINS` 收敛成具体域名。
+- **`DELETE /threads/{id}` 目前是 501。** `SqliteSaver` 没有 `delete_thread`；「说删了其实没删」
+  是记忆系统里最难查的 bug，所以宁可明说不支持。长期偏好的遗忘走 `delete_user_preference` 工具。
+- **`SummarizationMiddleware` 的摘要调用是否混进 `token` 流，尚未验证。** 用 `debug_stream=true`
+  可以在 `token` 事件里看到 `model` / `node` 自行判断（摘要走 `build_summary_llm`，模型名与主模型不同）。
+  刻意**没有**按模型名过滤 —— 误杀正文比多显示一段摘要更糟。
+
+### 脚本 / curl 用法
+
+```bash
+# 流式（-N 关掉 curl 自己的缓冲，否则看不到逐 token）
+curl -N -X POST http://127.0.0.1:8000/run/stream \
+  -H 'Content-Type: application/json' -H 'X-User-Id: alice' \
+  -d '{"message": "langchain 笔记里讲了什么？", "session_id": "demo-1"}'
+
+# 非流式：拿聚合好的 JSON（answer / sources / tools_used / interrupted）
+curl -X POST http://127.0.0.1:8000/run \
+  -H 'Content-Type: application/json' -H 'X-User-Id: alice' \
+  -d '{"message": "你好", "session_id": "demo-1"}'
+
+# HITL：收到 interrupt 事件后，按 action_requests 的**顺序**回填决策
+curl -N -X POST http://127.0.0.1:8000/resume \
+  -H 'Content-Type: application/json' -H 'X-User-Id: alice' \
+  -d '{"thread_id": "alice:demo-1", "decisions": [{"type": "approve"}]}'
+```
+
+`decisions` 与 `interrupt` 事件里的 `action_requests` **按位置配对**（LangGraph 的约定，同
+`main.py` 的 `_prompt_for_hitl`）：`type` 取 `approve` / `edit` / `reject`，`edit` 必须同时给出
+`args`（替换后的完整工具入参）—— 少给一个会在 worker 里炸，这里不替它兜，宁可在 `error`
+事件里暴露出来。
 
 ## 关键依赖
 
@@ -447,7 +647,10 @@ uv run python demos/structured_output.py
 | `jieba` | ≥ 0.42.1 | BM25 中文分词 |
 | `rank-bm25` | ≥ 0.2.2 | BM25Retriever 的稀疏检索实现 |
 | `python-dotenv` | ≥ 1.2.2 | `.env` 加载 |
+| `fastapi` | ≥ 0.115.0 | HTTP/SSE 服务层（`service/`） |
+| `uvicorn[standard]` | ≥ 0.30.0 | ASGI 服务器 |
 | `pytest` | ≥ 8.0.0（dev） | 单元测试 |
+| `httpx` | ≥ 0.27.0（dev） | `fastapi.testclient` 的传输层（`tests/test_service.py`） |
 
 ## 学习资源
 
@@ -581,6 +784,7 @@ uv run python main.py --log-level DEBUG      # 看 ACL 过滤 / BM25 重建原�
 | 长期记忆 | `SqliteStore` → `data/memory/store.sqlite` | `PostgresStore` |
 | 用户隔离 | `user_id` 命名空间（`UserContext` 注入） | 同上，`user_id` 取自鉴权层 |
 | thread_id | `<user_id>:<session>` 由 `new_thread_id()` 生成 | 由客户端/会话表给出稳定 session_id |
+| run 并发 | `AgentRunner` 信号量串行（`AGENT_SERVICE_MAX_CONCURRENCY=1`） | 换完 checkpointer 后才可调大；且**仍需单 worker**（BM25 内存索引 + torch 不共享） |
 
 替换只需改 `agent/context/short_term.py` / `long_term.py` 里的工厂函数（各一处），
 `identity.py` / `builder.py` / 调用方都不用动：
@@ -597,6 +801,9 @@ def create_checkpointer():
 - `user_id` 必须来自请求上下文，**绝不要**用模块级常量或让会话随机 uuid —— 那正是本项目早期
   `USER_ID = "demo-user"` 的坑（所有用户共用一份偏好）；
 - 工具侧读身份统一走 `user_id_from_runtime(runtime)`，不要自己从别处取。
+- 跑 `service/` 时，**串行化只有在「断开也能真停掉 worker」时才成立**：闸门放出去而 worker
+  还在跑，等于没有闸门。换完后端记得把 `AGENT_SERVICE_MAX_CONCURRENCY` 一并调大，
+  否则吞吐不会变（详见「十二、服务层 · 并发与取消」）。
 
 ## License
 
