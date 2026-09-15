@@ -1,10 +1,532 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <title>$Title$</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>mineLangChain · Agent 调试台</title>
+<style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, "Microsoft YaHei", sans-serif; background: #f5f5f5;
+           height: 100vh; display: flex; flex-direction: column; }
+    #header { background: #1a1a2e; color: #fff; padding: 10px 16px; display: flex;
+              align-items: center; gap: 10px; flex-wrap: wrap; }
+    #header h1 { font-size: 15px; font-weight: 600; }
+    .badge { font-size: 11px; background: rgba(255,255,255,.15); padding: 2px 8px;
+             border-radius: 4px; font-family: ui-monospace, Consolas, monospace; }
+    #header button { margin-left: auto; background: #4caf50; color: #fff; border: 0;
+                     padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+    #identity { background: #fff; border-bottom: 1px solid #e0e0e0; padding: 8px 16px;
+                display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+    #identity label { color: #555; }
+    #identity input, #identity select { padding: 4px 8px; border: 1px solid #ddd;
+                border-radius: 6px; font-size: 12px; }
+    #identity input[type=text], #identity input[type=password] { width: 150px; }
+    #messages { flex: 1; overflow-y: auto; padding: 16px; display: flex;
+                flex-direction: column; gap: 10px; }
+    .msg { max-width: 82%; padding: 9px 13px; border-radius: 12px; line-height: 1.55;
+           font-size: 14px; white-space: pre-wrap; word-break: break-word; }
+    .msg.user { align-self: flex-end; background: #1a73e8; color: #fff; }
+    .msg.assistant { align-self: flex-start; background: #fff; border: 1px solid #e0e0e0;
+                     position: relative; padding-right: 52px; }
+    .msg.assistant.streaming { border-color: #1a73e8; }
+    .msg.system { align-self: center; background: #fff3cd; color: #856404; font-size: 12px;
+                  border-radius: 6px; max-width: 95%; }
+    .msg.error { align-self: center; background: #fdecea; color: #b71c1c; font-size: 12px;
+                 border-radius: 6px; max-width: 95%; }
+    /* ── Markdown 气泡：父级 .msg 是 pre-wrap（用户消息要保留换行），渲染模式必须改成 normal，
+       否则块级元素之间的源码换行会被再显示一遍，段落之间全是空行。 ── */
+    .msg.assistant .md-body { white-space: normal; }
+    .msg.assistant .md-body.raw { white-space: pre-wrap; }
+    .md-p { margin: 0 0 8px; }
+    .md-p:last-child, .md-list:last-child, .md-table:last-child, .md-pre:last-child { margin-bottom: 0; }
+    .md-h { font-weight: 650; margin: 10px 0 6px; line-height: 1.35; }
+    .md-h:first-child { margin-top: 0; }
+    .md-h1 { font-size: 17px; } .md-h2 { font-size: 16px; } .md-h3 { font-size: 15px; }
+    .md-h4, .md-h5, .md-h6 { font-size: 14px; }
+    .md-list { margin: 0 0 8px; padding-left: 22px; }
+    .md-list li { margin: 2px 0; }
+    .md-list .md-list { margin: 2px 0 2px; }
+    .md-bq { margin: 0 0 8px; padding: 2px 0 2px 10px; border-left: 3px solid #c7d3ee; color: #555; }
+    .md-hr { border: 0; border-top: 1px solid #e0e0e0; margin: 10px 0; }
+    .md-ic { background: #f0f2f7; border-radius: 4px; padding: 1px 5px;
+             font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+    .md-pre { background: #1e1e2e; color: #e6e6e6; border-radius: 8px; padding: 9px 11px;
+              margin: 0 0 8px; overflow-x: auto; position: relative; }
+    .md-pre code { background: none; color: inherit; padding: 0; font-size: 12.5px;
+                   white-space: pre; word-break: normal; line-height: 1.5;
+                   font-family: ui-monospace, Consolas, monospace; }
+    .md-lang { position: absolute; top: 4px; right: 8px; font-size: 10px; color: #8890b0;
+               font-family: ui-monospace, Consolas, monospace; }
+    .md-table { border-collapse: collapse; margin: 0 0 8px; font-size: 13px; display: block;
+                overflow-x: auto; max-width: 100%; }
+    .md-table th, .md-table td { border: 1px solid #dfe3ea; padding: 4px 9px; }
+    .md-table th { background: #f0f2f7; font-weight: 600; }
+    .md-a { color: #1a73e8; }
+    .raw-toggle { position: absolute; top: 5px; right: 6px; font-size: 10px; padding: 1px 6px;
+                  border: 1px solid #d5d5d5; border-radius: 4px; background: #fafafa; color: #666;
+                  cursor: pointer; opacity: 0; transition: opacity .15s; }
+    .msg.assistant:hover .raw-toggle { opacity: 1; }
+    .tool { align-self: flex-start; font-size: 12px; color: #444; background: #eef3ff;
+            border-left: 3px solid #1a73e8; padding: 6px 10px; border-radius: 6px;
+            max-width: 90%; font-family: ui-monospace, Consolas, monospace; }
+    .sources { font-size: 11px; color: #2e7d32; margin-top: 4px; word-break: break-all; }
+    #hitl { display: none; padding: 10px 16px; background: #fff8e1; border-top: 1px solid #ffe082; }
+    #hitl h3 { font-size: 13px; margin-bottom: 6px; color: #f57f17; }
+    #hitl pre { font-size: 11px; background: #fff; padding: 8px; border-radius: 4px;
+                margin-bottom: 8px; overflow-x: auto; max-height: 160px; }
+    #hitl-actions { display: flex; gap: 8px; }
+    #hitl-actions button { padding: 6px 14px; border: 0; border-radius: 6px; font-size: 13px;
+                           cursor: pointer; color: #fff; }
+    .b-approve { background: #4caf50; } .b-reject { background: #f44336; }
+    .b-edit { background: #ff9800; }
+    #input-area { padding: 10px 16px; background: #fff; border-top: 1px solid #e0e0e0;
+                  display: flex; gap: 8px; }
+    #input-area input { flex: 1; padding: 10px 14px; border: 1px solid #ddd;
+                        border-radius: 8px; font-size: 14px; outline: none; }
+    #input-area button { padding: 10px 20px; background: #1a73e8; color: #fff; border: 0;
+                         border-radius: 8px; font-size: 14px; cursor: pointer; }
+    button:disabled { background: #aaa !important; cursor: not-allowed; }
+</style>
 </head>
 <body>
-$END$
+<div id="header">
+    <h1>mineLangChain Agent</h1>
+    <span class="badge" id="thread-badge">未开始</span>
+    <span class="badge" id="state-badge">就绪检查中…</span>
+    <button id="new-session">新会话</button>
+</div>
+
+<div id="identity">
+    <label>X-User-Id <input type="text" id="uid" value="local-dev"></label>
+    <label>X-Role
+        <select id="role"><option value="user">user</option><option value="admin">admin</option></select>
+    </label>
+    <label>Bearer <input type="password" id="token" placeholder="token 模式才需要"></label>
+    <label><input type="checkbox" id="debug"> debug_stream</label>
+    <label><input type="checkbox" id="md" checked> markdown</label>
+    <span style="color:#888">admin 需在 AGENT_SERVICE_ADMIN_USER_IDS 白名单内才生效</span>
+</div>
+
+<div id="messages"></div>
+
+<div id="hitl">
+    <h3>⚠️ 工具调用需要确认（HITL）</h3>
+    <pre id="hitl-details"></pre>
+    <div id="hitl-actions">
+        <button class="b-approve" data-decision="approve">批准</button>
+        <button class="b-edit" data-decision="edit">改参数后批准</button>
+        <button class="b-reject" data-decision="reject">拒绝</button>
+    </div>
+</div>
+
+<div id="input-area">
+    <input id="msg-input" type="text" placeholder="输入消息，Enter 发送…" autocomplete="off">
+    <button id="send-btn">发送</button>
+</div>
+
+<script>
+// 事件词汇表见 service/events.py：run_started / token / tool_call / tool_progress /
+// tool_result / state_update / interrupt / final / error / done。
+// session_id 存 localStorage：thread_id = `<user_id>:<session_id>`，刷新页面不丢会话。
+const $ = (id) => document.getElementById(id);
+const messagesEl = $('messages'), inputEl = $('msg-input'), sendBtn = $('send-btn');
+const hitlEl = $('hitl'), hitlDetails = $('hitl-details');
+const threadBadge = $('thread-badge'), stateBadge = $('state-badge');
+
+let sessionId = localStorage.getItem('agent.session') || newSessionId();
+let threadId = null, streamingEl = null, pendingRequests = null, busy = false;
+
+function newSessionId() {
+    const id = (crypto.randomUUID ? crypto.randomUUID().slice(0, 12) : String(Date.now()));
+    localStorage.setItem('agent.session', id);
+    return id;
+}
+
+function headers(extra) {
+    const h = { 'Content-Type': 'application/json', 'X-User-Id': $('uid').value.trim(),
+                'X-Role': $('role').value };
+    const token = $('token').value.trim();
+    if (token) h['Authorization'] = 'Bearer ' + token;
+    return Object.assign(h, extra || {});
+}
+
+function addMessage(cls, text) {
+    const div = document.createElement('div');
+    div.className = 'msg ' + cls;
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    return div;
+}
+
+function addTool(html) {
+    const div = document.createElement('div');
+    div.className = 'tool';
+    div.innerHTML = html;           // 只插入本文件自己拼的字符串，不含模型输出
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    return div;
+}
+
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ────────────── 极简 Markdown 渲染（无第三方依赖） ──────────────
+// 为什么不挂 marked/DOMPurify 的 CDN：这台机器实测连不上外网（HF 重试那次），
+// 离线时调试页会静默退化成纯文本 —— 比「丑」更难查。
+// 安全顺序：**先整体转义、再做 markdown 变换**，模型输出里的 <script>/onerror= 只会变成
+// 字面文本，从构造上杜绝 XSS；代价是块标记要认 &gt; 而不是 >（引用块那里是个坑）。
+// 支持：围栏代码块（带语言标签）、行内码、粗体/斜体/删除线、标题、有序/无序/嵌套列表、
+// 表格（含对齐）、引用、分隔线、[文字](链接)。不支持：HTML 内嵌、图片、脚注。
+const PH = /\u0000(\d+)\u0001/g;       // 代码片段占位符，避开 * _ 在代码里被当强调
+const RE_FENCE = /^\s*(`{3,}|~{3,})\s*([\w.+-]*)\s*$/;
+const RE_FENCE_END = /^\s*(`{3,}|~{3,})\s*$/;
+const RE_HEAD = /^\s*(#{1,6})\s+(.*?)\s*#*\s*$/;
+const RE_HR = /^\s*(-{3,}|_{3,}|\*{3,})\s*$/;
+const RE_QUOTE = /^\s*&gt;/;
+const RE_LIST = /^(\s*)([-*+]|\d+[.)])\s+/;
+const asList = (l) => RE_LIST.exec(l);
+
+function mdInline(str, store) {
+    let s = str;
+    s = s.replace(/`([^`\n]+)`/g, (_, c) => {
+        store.push('<code class="md-ic">' + c + '</code>');
+        return '\u0000' + (store.length - 1) + '\u0001';
+    });
+    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, '$1<em>$2</em>');
+    s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^_\w])_([^_\n]+)_(?![_\w])/g, '$1<em>$2</em>');
+    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    s = s.replace(/\[([^\]\n]*)\]\(([^)\s]+)\)/g, (_, t, u) => {
+        // 只放行显式安全的协议；javascript: / data: 退回纯文本。t/u 已转义过，不能再 esc。
+        if (!/^(https?:|mailto:|\/)/i.test(u)) return '[' + t + '](' + u + ')';
+        return '<a class="md-a" href="' + u + '" target="_blank" rel="noopener noreferrer nofollow">'
+               + t + '</a>';
+    });
+    return s.replace(PH, (_, k) => store[+k]);
+}
+
+function buildList(items, pos, indent, store) {
+    const ordered = items[pos].ordered;
+    let s = ordered ? '<ol class="md-list">' : '<ul class="md-list">';
+    let i = pos;
+    while (i < items.length && items[i].indent >= indent) {
+        if (items[i].indent > indent) {      // 开场就深缩进（上游列表不常规）：防御性吃掉
+            const nested = buildList(items, i, items[i].indent, store);
+            s += nested[0]; i = nested[1]; continue;
+        }
+        s += '<li>' + mdInline(items[i].text, store).replace(/\n/g, '<br>');
+        i++;
+        if (i < items.length && items[i].indent > indent) {   // 常规嵌套：挂进当前 <li>
+            const nested = buildList(items, i, items[i].indent, store);
+            s += nested[0]; i = nested[1];
+        }
+        s += '</li>';
+        // 同级但换了列表类型（- 后面接 1.）→ 结束本列表，交给外层
+        if (i < items.length && items[i].indent === indent && items[i].ordered !== ordered) break;
+    }
+    return [s + (ordered ? '</ol>' : '</ul>'), i];
+}
+
+function renderMarkdown(text) {
+    const store = [];
+    const lines = esc(text).split('\n');
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) { i++; continue; }
+
+        const fence = RE_FENCE.exec(line);
+        if (fence) {
+            const body = [];
+            i++;
+            while (i < lines.length && !RE_FENCE_END.test(lines[i])) { body.push(lines[i]); i++; }
+            i++;                             // 跳过结束围栏；没闭合就直接到结尾，不报错
+            out.push('<pre class="md-pre">'
+                     + (fence[2] ? '<span class="md-lang">' + fence[2] + '</span>' : '')
+                     + '<code>' + body.join('\n') + '</code></pre>');
+            continue;
+        }
+        if (RE_HR.test(line)) { out.push('<hr class="md-hr">'); i++; continue; }
+
+        const head = RE_HEAD.exec(line);
+        if (head) {
+            out.push('<div class="md-h md-h' + head[1].length + '">'
+                     + mdInline(head[2], store) + '</div>');
+            i++;
+            continue;
+        }
+
+        if (RE_QUOTE.test(line)) {
+            const body = [];
+            while (i < lines.length && RE_QUOTE.test(lines[i])) {
+                body.push(lines[i].replace(/^\s*&gt;\s?/, '')); i++;
+            }
+            out.push('<blockquote class="md-bq">'
+                     + mdInline(body.join('\n'), store).replace(/\n/g, '<br>') + '</blockquote>');
+            continue;
+        }
+
+        // 表格：本行含 | 且下一行是 |---|---| 分隔行
+        if (line.includes('|') && i + 1 < lines.length
+            && /^\s*\|?[\s:|-]*-[\s:|-]*\|[\s:|-]*$/.test(lines[i + 1])) {
+            const cells = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '')
+                .split('|').map((c) => c.trim());
+            const headCells = cells(line);
+            const align = cells(lines[i + 1]).map((c) =>
+                (c.startsWith(':') && c.endsWith(':')) ? 'center'
+                    : c.endsWith(':') ? 'right' : '');
+            const sty = (k) => (align[k] ? ' style="text-align:' + align[k] + '"' : '');
+            i += 2;
+            let t = '<table class="md-table"><thead><tr>';
+            headCells.forEach((c, k) => { t += '<th' + sty(k) + '>' + mdInline(c, store) + '</th>'; });
+            t += '</tr></thead><tbody>';
+            while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+                const row = cells(lines[i]);
+                t += '<tr>';
+                for (let c = 0; c < headCells.length; c++) {
+                    t += '<td' + sty(c) + '>' + mdInline(row[c] || '', store) + '</td>';
+                }
+                t += '</tr>';
+                i++;
+            }
+            out.push(t + '</tbody></table>');
+            continue;
+        }
+
+        if (asList(line)) {
+            const items = [];
+            while (i < lines.length) {
+                const m = asList(lines[i]);
+                if (m) {
+                    items.push({ indent: m[1].length, ordered: /\d/.test(m[2]),
+                                 text: lines[i].slice(m[0].length) });
+                    i++;
+                } else if (items.length && lines[i].trim() && /^\s{2,}\S/.test(lines[i])) {
+                    items[items.length - 1].text += '\n' + lines[i].trim();   // 列表项续行
+                    i++;
+                } else break;
+            }
+            out.push(buildList(items, 0, items[0].indent, store)[0]);
+            continue;
+        }
+
+        const para = [];
+        while (i < lines.length && lines[i].trim() && !asList(lines[i])
+               && !RE_FENCE.test(lines[i]) && !RE_HEAD.test(lines[i])
+               && !RE_QUOTE.test(lines[i])) { para.push(lines[i]); i++; }
+        out.push('<p class="md-p">'
+                 + mdInline(para.join('\n'), store).replace(/\n/g, '<br>') + '</p>');
+    }
+    return out.join('');
+}
+
+// ── assistant 气泡：内部一直累加原始 markdown（el._raw），每次从 _raw 整段重渲染。
+//    不能直接累加 innerHTML —— token 会把 ** 拆成两半，逐段拼 HTML 会错乱。 ──
+function makeAssistant() {
+    const div = document.createElement('div');
+    div.className = 'msg assistant';
+    const body = document.createElement('div');
+    body.className = 'md-body';
+    const toggle = document.createElement('button');
+    toggle.className = 'raw-toggle';
+    toggle.type = 'button';
+    toggle.textContent = '原文';
+    toggle.addEventListener('click', () => {
+        div.classList.toggle('show-raw');
+        toggle.textContent = div.classList.contains('show-raw') ? '渲染' : '原文';
+        paintAssistant(div);
+    });
+    div.appendChild(body);
+    div.appendChild(toggle);
+    div._raw = '';
+    div._body = body;
+    messagesEl.appendChild(div);
+    return div;
+}
+
+function paintAssistant(el) {
+    if (!el) return;
+    // 复选框不勾 = 回到原来的纯文本显示（想看模型原始输出时很有用）
+    const raw = el.classList.contains('show-raw') || !$('md').checked;
+    el._body.classList.toggle('raw', raw);
+    if (raw) el._body.textContent = el._raw;
+    else el._body.innerHTML = renderMarkdown(el._raw);
+}
+
+// 流式节流：每个 token 都重刷整段 innerHTML 会闪，大回答上还会拖住主线程。
+// 但标签页在后台时 rAF 不触发，所以 final / finally 里必须再直刷一次。
+let renderQueued = false;
+function schedulePaint(el) {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+        renderQueued = false;
+        paintAssistant(el);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+    });
+}
+
+// ───────────────── SSE 读取（fetch + reader，因为要 POST） ─────────────────
+async function readSse(resp, onEvent) {
+    const reader = resp.body.getReader(), decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop();
+        for (const part of parts) {
+            if (!part.trim()) continue;
+            let type = 'message', dataStr = '';
+            for (const line of part.split('\n')) {
+                if (line.startsWith(':')) continue;              // keep-alive 注释帧
+                if (line.startsWith('event: ')) type = line.slice(7).trim();
+                else if (line.startsWith('data: ')) dataStr += line.slice(6);
+            }
+            let data = {};
+            try { data = dataStr ? JSON.parse(dataStr) : {}; } catch { /* 半截帧，忽略 */ }
+            onEvent(type, data);
+        }
+    }
+}
+
+function handleEvent(type, d) {
+    if (type === 'run_started') {
+        threadId = d.thread_id;
+        threadBadge.textContent = d.thread_id + ' · ' + d.role;
+    } else if (type === 'token') {
+        if (!streamingEl) streamingEl = makeAssistant();
+        streamingEl.classList.add('streaming');
+        streamingEl._raw += d.text || '';
+        schedulePaint(streamingEl);
+    } else if (type === 'tool_call') {
+        addTool('⚙ 调用工具 <b>' + esc(d.name) + '</b> ' + esc(JSON.stringify(d.args || {})));
+    } else if (type === 'tool_progress') {
+        const p = d.data || {};
+        if (p.step && p.total) addTool('… ' + esc(p.event || 'progress') + ' ' + p.step + '/' + p.total);
+        else addTool('… ' + esc(JSON.stringify(p)));
+    } else if (type === 'tool_result') {
+        const src = (d.sources || []);
+        addTool('✓ ' + esc(d.name || 'tool') + ' 返回' +
+                (src.length ? '<div class="sources">引用 ' + src.length + ' 条：' +
+                    src.map(esc).join('<br>') + '</div>' : ''));
+    } else if (type === 'state_update') {
+        addTool('◇ state ' + esc(JSON.stringify(d)));
+    } else if (type === 'interrupt') {
+        pendingRequests = d.action_requests || [];
+        hitlDetails.textContent = JSON.stringify(pendingRequests, null, 2);
+        hitlEl.style.display = 'block';
+        addMessage('system', '对话已暂停，等待审批（' + pendingRequests.length + ' 条工具调用）');
+    } else if (type === 'final') {
+        // token 一帧都没收到（比如整个回答走 tool 返回）时用 final 里的全量兼底
+        if (streamingEl && !streamingEl._raw && d.answer) streamingEl._raw = d.answer;
+        paintAssistant(streamingEl);
+        if (d.cancelled) addMessage('system', '本次 run 已被取消（连接断开）');
+        else if (d.turn_count != null)
+            addMessage('system', '本轮结束 · 累计消息 ' + d.turn_count + ' 条' +
+                       (d.tools_used && d.tools_used.length ? ' · 工具 ' + d.tools_used.join(', ') : ''));
+    } else if (type === 'error') {
+        addMessage('error', '错误[' + esc(d.error_type || '?') + ']：' + esc(d.detail || ''));
+    }
+}
+
+async function post(url, body) {
+    busy = true; sendBtn.disabled = true;
+    streamingEl = makeAssistant();
+    streamingEl.classList.add('streaming');
+    try {
+        const resp = await fetch(url, { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+        if (!resp.ok) {
+            const text = await resp.text();
+            addMessage('error', 'HTTP ' + resp.status + '：' + text.slice(0, 300));
+            return;
+        }
+        await readSse(resp, handleEvent);
+    } catch (err) {
+        addMessage('error', '请求失败：' + err.message);
+    } finally {
+        if (streamingEl) {
+            streamingEl.classList.remove('streaming');
+            paintAssistant(streamingEl);      // rAF 可能被后台标签页节流，收尾必须直刷一次
+            if (!streamingEl._raw) streamingEl.remove();
+        }
+        streamingEl = null; busy = false; sendBtn.disabled = false; inputEl.focus();
+    }
+}
+
+function sendMessage() {
+    const text = inputEl.value.trim();
+    if (!text || busy) return;
+    inputEl.value = '';
+    addMessage('user', text);
+    hitlEl.style.display = 'none';
+    post('/run/stream', { message: text, session_id: sessionId, debug_stream: $('debug').checked });
+}
+
+async function decide(kind) {
+    if (!pendingRequests || !threadId) return;
+    const decisions = [];
+    for (const req of pendingRequests) {
+        if (kind === 'edit') {
+            const raw = prompt('替换后的工具入参（JSON）：', JSON.stringify(req.args || {}));
+            if (raw === null) return;
+            let args;
+            try { args = JSON.parse(raw); } catch { addMessage('error', 'JSON 解析失败'); return; }
+            decisions.push({ type: 'edit', args });
+        } else {
+            decisions.push({ type: kind });
+        }
+    }
+    hitlEl.style.display = 'none';
+    pendingRequests = null;
+    await post('/resume', { thread_id: threadId, decisions });
+}
+
+async function checkHealth() {
+    // 页面现在会在 agent 构建期间就加载出来（构建在后台线程跑，端口立刻监听），
+    // 所以这里必须**轮询到就绪为止**，否则状态栏会永远停在「未就绪」。
+    for (let attempt = 0; attempt < 150; attempt++) {
+        try {
+            const r = await fetch('/health');
+            const d = await r.json().catch(() => ({}));
+            if (r.ok) {
+                stateBadge.textContent = d.memory_backend + ' · ' + d.model + ' · auth=' + d.auth_mode;
+                if (attempt > 0) addMessage('system', 'agent 已就绪，可以开始对话');
+                return;
+            }
+            stateBadge.textContent = d.detail || ('未就绪 HTTP ' + r.status);
+            // 构建失败不会自愈（缺 key / 缓存不在），再轮询只是白转
+            if (typeof d.detail === 'string' && d.detail.includes('构建失败')) return;
+        } catch (e) {
+            stateBadge.textContent = '健康检查失败：' + e.message;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+}
+
+sendBtn.addEventListener('click', sendMessage);
+inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); sendMessage(); } });
+$('new-session').addEventListener('click', () => {
+    sessionId = newSessionId(); threadId = null;
+    messagesEl.innerHTML = ''; threadBadge.textContent = '新会话 ' + sessionId;
+    addMessage('system', '已开启新会话 session=' + sessionId + '（旧会话的短期记忆仍在服务端）');
+});
+document.querySelectorAll('#hitl-actions button')
+    .forEach((b) => b.addEventListener('click', () => decide(b.dataset.decision)));
+$('md').addEventListener('change', () => {
+    // 切换开关后重画已有气泡：渲染结果不能回推，所以从 _raw 重渲染
+    document.querySelectorAll('.msg.assistant').forEach(paintAssistant);
+});
+
+threadBadge.textContent = 'session ' + sessionId;
+stateBadge.textContent = '正在检查服务状态…';
+checkHealth();
+inputEl.focus();
+</script>
 </body>
 </html>
