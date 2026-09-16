@@ -634,6 +634,115 @@ curl -N -X POST http://127.0.0.1:8000/resume \
 `args`（替换后的完整工具入参）—— 少给一个会在 worker 里炸，这里不替它兜，宁可在 `error`
 事件里暴露出来。
 
+## 十三、ReAct 模式（Yao 2022 文本式，审计 / 合规）
+
+> 经典 ReAct 模式：模型在 content 里写 ``Thought:`` / ``Action: name[args]`` / ``Action: Finish[answer]``，
+> 每一步推理都打到终端 / SSE / checkpoint。**不是给生产用，是给"我要看模型怎么想"用的**。
+
+### 一句话目标
+
+把 agent 的"思考过程"从模型脑子里**显式地**拿到外面来——审计 / 合规 / 教学场景用。
+默认的 tool-calling 模式（`build_agent()`）推理在模型内部不可见，ReAct 模式补这个口子。
+
+### 启动方式
+
+```bash
+# 同一份 build_agent() / 同一份 .env，加 --react 即可
+uv run python main.py --react                          # 走 ReAct 模式的 REPL
+uv run python main.py --react --debug                  # 额外打印每步 state 增量
+uv run python main.py --react --user alice --session s1  # 指定身份（与 tool-calling 模式互通）
+uv run python demos/text_react_mode.py                 # 对比 demo：同 4 问跑两种模式，末尾打对比表
+uv run python demos/text_react_mode.py --limit 2       # 限制问题数（跑全 5 条要 1~2 分钟）
+uv run pytest tests/test_text_react.py -v              # 16 个单测，完全离线
+```
+
+终端会看到：
+
+```
+★ [react] Thought: 用户问 LangChain 与 ReAct 区别，我先想想……
+★ [react] Action: search_docs[{"query": "create_agent vs react"}]
+★ [react] Observation: <retrieved_documents count="3">……
+★ [react] Thought: 检索结果够用了
+★ [react] Action: Finish[create_agent 是 LangChain 1.x 提供的 tool-calling 工厂……]
+```
+
+`★ [react]` 前缀是 audit 友好的——`grep '★ \[react\]' messages.log` 就能拿到完整推理链。
+
+### 与 tool-calling 模式的对比
+
+| 维度 | `build_agent()` (default) | `build_text_react_agent()` |
+|---|---|---|
+| 推理位置 | 模型内部 | `AIMessage.content` 明文 |
+| 输出格式 | 结构化 `tool_calls` | `Thought: / Action: / Finish:` 文本 |
+| 并行工具 | ✓（一次可调多个） | ✗（协议本身串行） |
+| Token 用量 | 低（推理在内部） | 高（每步 Thought 都吃 token） |
+| 延迟 | 低 | 高（每步多一次"想"的过程） |
+| 模型要求 | 需要 tool calling 支持 | 任何 text-generation 模型都行 |
+| 可观测性 | 需 LangSmith 跟踪推理 | 终端 / SSE / checkpoint 直接可读 |
+| 适合场景 | 生产 default | 审计 / 合规 / 教学 / 调试 |
+| 引用校验 | `verify_rag_sources()` 可用 | 可用（`ToolNode` 保留 `content_and_artifact`） |
+| 多租户 ACL | ✓ `ACLRetriever` 走 ContextVar | ✓ 同一份 `_assemble_rag_tool()` |
+| 长期记忆 | ✓ `preference_tools` 走 `ToolRuntime` | ✓ 同（`ToolNode` 注入） |
+| 短期记忆 | ✓ `SqliteSaver` | ✓ 同（`SqliteSaver`） |
+| 中间件 | `ModelCallLimit` + `HumanInTheLoop` + `Summarization` | **都不挂**：步数上限走 `RemainingSteps(15)`，HITL 留作 v2，Summarization 审计场景反而不要 |
+| 结构化输出 | ✓ `ToolStrategy(schema)` | ✗（文本模式难以强收 Pydantic；按需另说） |
+| HITL | ✓ `HumanInTheLoopMiddleware` | ✗（v1 不挂；后续可加 `interrupt_before=["tools"]` 全局暂停） |
+
+### 架构
+
+```
+build_text_react_agent()  →  LangGraph StateGraph
+    │
+    ├─ nodes:  agent (LLM 调 + 文本解析)  +  tools (官方 ToolNode)
+    ├─ state:  ReactState(MessagesState + remaining_steps: RemainingSteps)
+    ├─ edges:  START → agent ──should_continue──→ tools → agent
+    │                  │ Action: Finish
+    │                  └──────────────────────────→ END
+    └─ shared:  SqliteSaver (checkpointer) + SqliteStore + context_schema=UserContext
+```
+
+**为什么自建 StateGraph 而不是用 `langchain_classic.AgentExecutor`**：
+
+| 痛点 | StateGraph 怎么解决 |
+|---|---|
+| `AgentExecutor` 调 `tool.run()`，没有 `ToolRuntime` 注入 | 走 `ToolNode`，自动注入 `store` / `context` / `stream_writer` |
+| `tool.run()` 不会保留 `content_and_artifact` 的 `artifact` | 走 `ToolNode` + `BaseTool._run`，`verify_rag_sources()` 仍可用 |
+| `AgentExecutor` 没有 `checkpointer` / `store` / 5 stream_modes | 走 `StateGraph.compile(checkpointer=..., store=...)` |
+| `langchain.agents.middleware`（`ModelCallLimit` / `HumanInTheLoop` / `Summarization`）不适用 | 步数走 `_agent_node` 里的本轮 `AIMessage` 计数守卫（超 `MAX_REACT_STEPS` 抛错）+ `recursion_limit` 兑底；HITL / 摘要 v1 跳过 |
+
+`agent/text_react.py` 全文 ~400 行，核心三段：
+1. **`_parse_react_step(content)`** —— 把 LLM 输出解析为 `ReActStep(is_finish, thought, action_name, action_input, final_answer)`；缺 `Action:` 行或 JSON 不合法直接 `ReActStepParseError` 抛出（**不做宽容重试**，避免审计日志被"假 Thought"污染）
+2. **`_agent_node(state, ...)`** —— 渲染 prompt（含工具描述 + 上一轮 scratchpad）→ 调 LLM → 解析 → 改写 AIMessage（**保留 content 当审计**，同时填 `tool_calls` 让 `ToolNode` 识别）
+3. **`_should_continue(state)`** —— 看最后一条 message：有 `tool_calls` 走 `tools`，否则 `END`
+
+### 与现有生态的复用
+
+| 能力 | 复用方式 |
+|---|---|
+| LLM | `build_llm()`（同一份 env config） |
+| checkpointer | `_get_checkpointer()`（SqliteSaver / InMemorySaver 双检锁单例） |
+| store | `_get_store()`（SqliteStore / InMemoryStore） |
+| RAG 工具 | `_assemble_rag_tool()`（Chroma + BM25 + RRF + `ACLRetriever`） |
+| 长期记忆 | `preference_tools` 四件套直接挂，`ToolNode` 注入 `ToolRuntime` |
+| 演示工具 | `slow_lookup` 直接挂，`ToolNode` 注入 `stream_writer` |
+| `UserContext` | `context_schema=UserContext`（与 `build_agent()` 同一份） |
+| Prompt 安全条款 | `REACT_FORMAT_INSTRUCTIONS`（`agent/prompts.py`）复用「不可信内容边界 / 引用来源 / 兜底流程」三段 |
+
+### 已知边界（v1）
+
+- **每步 Thought 都吃 token，但开销可控**：`chat_history` 只保留每轮 `Finish[answer]` 的最终答案、
+  不保留中间推理链（多轮不重复渲染历史），生产 default 仍不建议常开
+- **不可并行**：Yao 2022 协议本身串行（一次一个 Action）
+- **v1 是同步节点，不支持逐 token 流式**：`stream_mode="messages"` 在 ReAct 下按整段
+  `AIMessage` 一次性 flush（H1 未修，留作 v2）
+- **HITL 不挂**：`HumanInTheLoopMiddleware` 是 `langchain.agents.middleware`，不适用。后续可加 `interrupt_before=["tools"]` 全局暂停
+- **无 Summarization**：`chat_history` 是字符串化的，summary 中间件无意义；**审计场景下不压缩反而是 feature**
+- **格式协议主推合并式 `Action: name[json]`，但也兼容 Yao 2022 原版 `Action:` + `Action Input:` 独立行**
+  （H2 fallback）；仍不合法时抛 `ReActStepParseError` 走 `error` 事件（不做宽容重试）
+- **步数上限**：`_agent_node` 用本轮 `AIMessage` 计数守卫，超 `MAX_REACT_STEPS`（15）强制终止；
+  `recursion_limit`（`2×MAX+5`）只作最后一道防线
+- **服务层不上**：第一刀只做 `main.py --react` + demo；`service/app.py` 后续可加 `POST /run/react` 端点 + 新 SSE 事件名（`thought` / `observation` / `final_action`），不在本范围
+
 ## 关键依赖
 
 | 包 | 版本 | 作用 |
