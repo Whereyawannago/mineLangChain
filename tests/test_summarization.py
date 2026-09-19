@@ -18,6 +18,7 @@ from langchain.agents.middleware import SummarizationMiddleware
 from agent.middleware.summarization import (
     MAX_CONTEXT_TOKENS,
     SUMMARY_KEEP_TOKENS,
+    _SUMMARY_PROMPT,
     make_summarization_middleware,
 )
 
@@ -80,3 +81,32 @@ def test_explicit_model_overrides_default() -> None:
 def test_constants_are_reasonable() -> None:
     """defensive: 阈值常量必须 trigger > keep。"""
     assert MAX_CONTEXT_TOKENS > SUMMARY_KEEP_TOKENS > 0
+
+
+def test_default_summary_prompt_has_no_section_headers() -> None:
+    """内置英文模板的 SESSION INTENT / SUMMARY / ARTIFACTS / NEXT STEPS 标题
+    会随摘要回到上下文、被主模型模仿进回答里（「格式污染」）。默认摘要 prompt
+    必须换成不含这些分节标题的版本。"""
+    for forbidden in ("SESSION INTENT", "ARTIFACTS", "NEXT STEPS"):
+        assert forbidden not in _SUMMARY_PROMPT
+
+
+def test_summary_prompt_keeps_messages_placeholder() -> None:
+    """SummarizationMiddleware 用 str.format(messages=...) 填充 prompt，
+    少了 {messages} 占位符会直接抛 KeyError。"""
+    assert "{messages}" in _SUMMARY_PROMPT
+
+
+def test_summary_prompt_is_used_by_default() -> None:
+    """不传 summary_prompt 时，中间件应该用 _SUMMARY_PROMPT（而非内置英文模板）。"""
+    with patch("agent.middleware.summarization.build_summary_llm", return_value=_FakeChatModel()):
+        mw = make_summarization_middleware()
+    assert mw.summary_prompt == _SUMMARY_PROMPT
+
+
+def test_custom_summary_prompt_overrides_default() -> None:
+    """显式传 summary_prompt 应该覆盖默认值。"""
+    custom = "自定义摘要 prompt：{messages}"
+    with patch("agent.middleware.summarization.build_summary_llm", return_value=_FakeChatModel()):
+        mw = make_summarization_middleware(summary_prompt=custom)
+    assert mw.summary_prompt == custom

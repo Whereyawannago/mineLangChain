@@ -19,10 +19,11 @@ RAG（agent.rag 子包）：
 ⚠️ 本包 **import 时不读 .env、不配日志**（那些是入口脚本的事，见 agent/bootstrap.py）。
    入口脚本请在最开头显式调用一次 ``agent.bootstrap()``。
 
-   唯一保留在 import 期的环境写入是 ``HF_HOME``（就在下面）：
-   ``huggingface_hub`` 在 import 期就把缓存根目录固化成模块常量，而 ``.builder``
+   唯一保留在 import 期的环境写入是 ``HF_HOME`` / ``HF_HUB_OFFLINE``（就在下面）：
+   ``huggingface_hub`` 在 import 期就把它们固化成模块常量，而 ``.builder``
    会经 ``langchain_core → transformers`` 把它拖进来 —— 再晚就来不及了。
-   这不是配置，是缓存位置，且写入前用 ``setdefault``，不覆盖宿主进程已有的值。
+   这不是配置，是缓存位置与离线模式，且写入前用 ``setdefault`` / 尊重已有显式值，
+   不覆盖宿主进程已有的值。
 
 对外只需：
     from agent import bootstrap, build_agent
@@ -36,17 +37,20 @@ from .bootstrap import (
     PROJECT_ROOT,
     bootstrap,
     configure_hf_cache,
+    configure_hf_offline,
     configure_logging,
     load_env,
 )
 
 # 必须先于下面任何 langchain 相关的 import 执行 —— 原因见模块 docstring。
+# configure_hf_offline：模型已在缓存时默认离线，省掉每次启动的 hub 联网校验。
 configure_hf_cache()
+configure_hf_offline()
 
 from .builder import build_agent, build_structured_agent  # noqa: E402
 from .context import UserContext, new_thread_id  # noqa: E402
 from .middleware import MAX_CONTEXT_TOKENS  # noqa: E402
-from .prompts import SYSTEM_PROMPT  # noqa: E402
+from .prompts import REACT_FORMAT_INSTRUCTIONS, SYSTEM_PROMPT  # noqa: E402
 from .structured import (  # noqa: E402
     ChatReply,
     RAGAnswer,
@@ -54,23 +58,37 @@ from .structured import (  # noqa: E402
     get_schemas,
     verify_rag_sources,
 )
+from .text_react import (  # noqa: E402
+    FINISH_ACTION_NAME,
+    MAX_REACT_STEPS,
+    ReActStep,
+    ReActStepParseError,
+    build_text_react_agent,
+)
 
 __all__ = [
     # 引导（入口脚本第一步）
     "bootstrap",
     "load_env",
     "configure_hf_cache",
+    "configure_hf_offline",
     "configure_logging",
     "PROJECT_ROOT",
     "HF_CACHE_DIR",
     "build_agent",
     "build_structured_agent",
+    "build_text_react_agent",      # 经典文本式 ReAct (Yao 2022)，审计 / 合规用
     # 提示词（单一来源，见 agent/prompts.py）
     "SYSTEM_PROMPT",
+    "REACT_FORMAT_INSTRUCTIONS",
     # 身份 / 记忆持久化
     "UserContext",
     "new_thread_id",
     "MAX_CONTEXT_TOKENS",
+    "MAX_REACT_STEPS",              # ReAct 模式步数上限
+    "FINISH_ACTION_NAME",           # ReAct 收尾动作名（"Finish"）
+    "ReActStep",                   # 解析结果 dataclass
+    "ReActStepParseError",         # 解析失败异常
     "ChatReply",
     "RAGAnswer",
     "WeatherReport",

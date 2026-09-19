@@ -1,0 +1,45 @@
+# =============================================================================
+# 构建上下文排除清单 —— 决定哪些文件不会 COPY 进镜像
+# 本机（Windows）的 .venv / .huggingface / data 绝不能进镜像：
+#   - .venv 是 Windows 平台编译产物，Linux 里全是废文件且体积巨大
+#   - .huggingface 缓存由 Dockerfile 构建期重新拉取（跨平台干净下载）
+#   - data/ 是本机 sqlite/chroma 状态，索引签名锁绝对路径，带过去也失效；
+#     服务器侧走一次性灌库任务重建（见部署计划阶段 3.2）
+#   - .env 含密钥，走运行时 env_file 注入，不烧进镜像层
+# =============================================================================
+
+# 虚拟环境 / 缓存
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# HuggingFace 本机缓存（镜像内重新下）
+.huggingface/
+
+# 运行时数据与索引（服务器侧重建）
+data/
+
+# 密钥与本地配置
+.env
+.prod
+*.local
+
+# IDE / VCS / 文档
+.idea/
+.git/
+.gitignore
+.claude/
+.qoder/
+
+# 测试与开发产物
+tests/
+evals/results/
+
+# 语料在服务器侧通过 volume 只读挂载，不打进镜像
+corpus/
+
+# 本文件自身无需进上下文
+Dockerfile
+docker-compose.yml
+.dockerignore

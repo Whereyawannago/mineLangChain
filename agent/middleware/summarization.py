@@ -31,12 +31,27 @@ MAX_CONTEXT_TOKENS = 2000
 # 摘要后保留最近多少 token 的原始消息不动
 SUMMARY_KEEP_TOKENS = 400
 
+# 覆盖内置英文四段式模板（SESSION INTENT / SUMMARY / ARTIFACTS / NEXT STEPS）。
+# 内置模板会强制摘要模型输出带分节标题的摘要，这些标题随摘要被塞回对话上下文后，
+# 主模型看到就开始模仿这种格式，导致回答里冒出那些标题（「格式污染」）。
+# 这里换成中文、无标题的紧凑要点，更贴合中文对话，也避免污染输出格式。
+#
+# ⚠️ 必须保留 {messages} 占位符 —— SummarizationMiddleware 内部用
+#    str.format(messages=...) 填充，少了它会抛 KeyError。
+_SUMMARY_PROMPT = (
+    "请用中文把下面这段对话压缩成一段简洁的要点总结，作为后续对话的上下文。\n"
+    "需要保留：用户的目标和偏好、已经确定的结论或决策、以及尚未完成的事项。\n"
+    "要求：直接输出一段自然语言文字，不要使用任何标题、分节、序号或 Markdown 列表。\n\n"
+    "对话历史：\n{messages}"
+)
+
 
 def make_summarization_middleware(
     *,
     trigger_tokens: int | None = None,
     keep_tokens: int | None = None,
     model=None,
+    summary_prompt: str = _SUMMARY_PROMPT,
 ) -> SummarizationMiddleware:
     """构造一个内置 SummarizationMiddleware 实例。
 
@@ -50,11 +65,15 @@ def make_summarization_middleware(
     - keep:          摘要后保留最近 keep_tokens 个 token 的原始消息。
     - token_counter: 默认用 count_tokens_approximately（启发式估算），
                      不依赖具体模型的 count_tokens API。
+    - summary_prompt: 生成摘要用的 prompt。默认用 _SUMMARY_PROMPT（中文、无分节标题），
+                      避免内置英文模板的 SESSION INTENT / SUMMARY / ARTIFACTS / NEXT STEPS
+                      标题随摘要回到上下文、被主模型模仿进回答里。
 
-    三个参数都可选，便于演示 / 测试时动态调整阈值。
+    四个参数都可选，便于演示 / 测试时动态调整阈值。
     """
     return SummarizationMiddleware(
         model=model if model is not None else build_summary_llm(),
         trigger=("tokens", trigger_tokens if trigger_tokens is not None else MAX_CONTEXT_TOKENS),
         keep=("tokens", keep_tokens if keep_tokens is not None else SUMMARY_KEEP_TOKENS),
+        summary_prompt=summary_prompt,
     )

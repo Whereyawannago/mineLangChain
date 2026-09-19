@@ -13,13 +13,16 @@ minimax 的 ``/v1/embeddings``（协议不是 OpenAI 标准的 ``data[*].embeddi
 
 ⚠️ 网络依赖：首次运行需要从 huggingface.co / hf-mirror.com 拉模型权重。
    如果机器无法出网（DNS / 防火墙），请提前手动放模型到本地缓存目录。
+   权重已缓存后，默认会被 ``agent.bootstrap.configure_hf_offline`` 切成离线模式
+   （HF_HUB_OFFLINE=1），启动时不再向 hub 发校验请求；升级/换模型时用
+   ``AGENT_HF_OFFLINE=0`` 临时恢复在线。
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from agent.bootstrap import configure_hf_cache
+from agent.bootstrap import configure_hf_cache, configure_hf_offline
 
 if TYPE_CHECKING:
     from langchain_huggingface import HuggingFaceEmbeddings
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
 # 目录下的东西直接 import），真正生效的是 agent 包 __init__ 里那一次。
 # configure_hf_cache() 会在发现「固化值与期望值不一致」时打 WARNING，便于定位。
 configure_hf_cache()
+configure_hf_offline()
 
 # bge-small-zh-v1.5：中文友好、dim 适中、模型体积小（~93MB）
 EMBED_MODEL_NAME = "BAAI/bge-small-zh-v1.5"

@@ -30,7 +30,7 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 from langgraph.types import Command
 
-from agent import UserContext, bootstrap, build_agent, new_thread_id
+from agent import UserContext, bootstrap, build_agent, build_text_react_agent, new_thread_id
 from agent.context import (
     DEFAULT_USER_ID,
     ROLE_ADMIN,
@@ -130,16 +130,24 @@ def _prompt_for_hitl(action_requests: list[dict]) -> dict | None:
     return {"decisions": decisions}
 
 
-def _drain_stream(agent, payload, config: dict, *, show_updates: bool, context=None) -> list:
+def _drain_stream(
+    agent, payload, config: dict, *, show_updates: bool, context=None,
+    agent_type: str = "tool-calling",
+) -> list:
     """执行一次 agent.stream，分发五种 mode 事件，返回所有 (mode, event) 列表。
 
     不抛 GraphInterrupt —— LangGraph 在 stream 模式下把中断作为
     `__interrupt__` update 事件 yield 出来，stream 自身会正常结束。
 
+    Args:
+        agent_type: ``"tool-calling"`` 用 ``<<<`` 前缀；``"react"`` 用 ``★ [react]``
+            前缀（让审计日志一眼能区分两种模式）。
+
     context: UserContext（身份）；会被 preference 工具经 ToolRuntime 读取。
     """
     in_token_run = False
     chunks: list[tuple[str, object]] = []
+    msg_prefix = "★ [react] " if agent_type == "react" else "<<< "
 
     for mode, event in agent.stream(
         payload, config=config, context=context, stream_mode=list(_ALL_MODES)
@@ -152,7 +160,7 @@ def _drain_stream(agent, payload, config: dict, *, show_updates: bool, context=N
             text = _extract_text(chunk.content)
             if text:
                 if not in_token_run:
-                    sys.stdout.write("\n<<< ")
+                    sys.stdout.write("\n" + msg_prefix)
                     in_token_run = True
                 sys.stdout.write(text)
                 sys.stdout.flush()
@@ -233,17 +241,21 @@ def _detect_interrupt(chunks: list[tuple[str, object]]) -> list[dict]:
     return action_requests
 
 
-def stream_turn(agent, user_input: str, config: dict, *, show_updates: bool, context=None) -> None:
+def stream_turn(agent, user_input: str, config: dict, *, show_updates: bool, context=None,
+               agent_type: str = "tool-calling") -> None:
     """调用一次 agent.stream，分发五种 stream_mode 事件，并处理 HITL 中断。
 
     流式调用 LangGraph 时，HumanInTheLoopMiddleware 触发的中断会被框架
     作为 `__interrupt__` update 事件 yield 出来 —— 我们用 _detect_interrupt
     检测到后，提示用户决策，再用 Command(resume=...) 恢复 stream。
+
+    ``agent_type="react"`` 时走 ReAct 模式（v1 不挂 HITL，interrupt 不会触发）。
     """
     payload = {"messages": [{"role": "user", "content": user_input}]}
 
     # 第一次 stream
-    chunks = _drain_stream(agent, payload, config, show_updates=show_updates, context=context)
+    chunks = _drain_stream(agent, payload, config, show_updates=show_updates,
+                           context=context, agent_type=agent_type)
 
     # 检查是否触发 HITL 中断
     action_requests = _detect_interrupt(chunks)
@@ -280,12 +292,21 @@ def main() -> None:
                         help="角色：admin 见所有 RAG 数据；user 仅白名单目录（见 identity.py）")
     parser.add_argument("--log-level", default=None,
                         help="日志级别（DEBUG/INFO/WARNING/ERROR），缺省读 AGENT_LOG_LEVEL")
+    parser.add_argument("--react", action="store_true",
+                        help="使用经典文本式 ReAct (Yao 2022) 模式：每步 Thought/Action 显式输出，"
+                             "适合审计/合规场景。慢、贵，但推理过程可见。")
     args = parser.parse_args()
 
     # 入口引导：.env → HF 缓存 → 日志。必须早于 build_agent()（它要读 ANTHROPIC_API_KEY）。
     bootstrap(log_level=args.log_level or ("DEBUG" if args.debug else None))
 
-    agent = build_agent()
+    # agent 选择：--react 走文本式 ReAct（审计模式），否则默认 tool-calling
+    if args.react:
+        agent = build_text_react_agent()
+        agent_type = "react"
+    else:
+        agent = build_agent()
+        agent_type = "tool-calling"
 
     # 身份：user_id 决定长期记忆命名空间；thread_id=<user>:<session> 决定短期记忆；
     # role 决定 RAG 检索时的可见文档集合。
@@ -300,19 +321,26 @@ def main() -> None:
     # 复制到服务端（每请求 set），不 reset 就是 ContextVar 泄漏 + 身份串台。
     ctx_token = set_current_context(context)
     try:
-        _repl(agent, config, context, show_updates=args.debug)
+        _repl(agent, config, context, show_updates=args.debug, agent_type=agent_type)
     finally:
         reset_current_context(ctx_token)
 
 
-def _repl(agent, config: dict, context: UserContext, *, show_updates: bool) -> None:
+def _repl(agent, config: dict, context: UserContext, *, show_updates: bool,
+          agent_type: str = "tool-calling") -> None:
     """交互式对话循环（从 main() 拆出来，好让 ContextVar 的 set/reset 能用 try/finally 包住）。"""
     print(f"=== 用户：{context.user_id} | 角色：{context.role} | 会话 ID：{context.thread_id} ===")
-    print("=== 短期/长期记忆 + RAG + 内置中间件三件套 + 五种 stream_mode ===")
-    print("  中间件已启用:")
-    print("    1) ModelCallLimitMiddleware  — thread_limit=15, run_limit=20")
-    print("    2) HumanInTheLoopMiddleware  — slow_lookup 调用前询问")
-    print("    3) SummarizationMiddleware   — 超 2000 token 自动摘要老消息")
+    if agent_type == "react":
+        print("=== 模式：经典文本式 ReAct (Yao 2022) — 审计 / 合规模式 ===")
+        print("  - 推理链显式：每步 Thought/Action/Observation 都打到终端")
+        print("  - 不挂 HITL / Summarization 中间件（v1 限制）")
+        print("  - 步数上限：MAX_REACT_STEPS=15（langgraph.managed.RemainingSteps）")
+    else:
+        print("=== 短期/长期记忆 + RAG + 内置中间件三件套 + 五种 stream_mode ===")
+        print("  中间件已启用:")
+        print("    1) ModelCallLimitMiddleware  — thread_limit=15, run_limit=20")
+        print("    2) HumanInTheLoopMiddleware  — slow_lookup 调用前询问")
+        print("    3) SummarizationMiddleware   — 超 2000 token 自动摘要老消息")
     scope = "全集（admin）" if context.role == ROLE_ADMIN else "user 白名单目录"
     print(f"  RAG 可见范围：{scope}")
     print("  数据流（stream_mode）:")
@@ -324,7 +352,10 @@ def _repl(agent, config: dict, context: UserContext, *, show_updates: bool) -> N
     print()
     print("试试：")
     print('  - 跟我说 "你好"  （看 token 流）')
-    print('  - 跟我说 "请用 slow_lookup 查一下北京天气"  （看 custom 流 + HITL 弹窗）')
+    if agent_type != "react":
+        print('  - 跟我说 "请用 slow_lookup 查一下北京天气"  （看 custom 流 + HITL 弹窗）')
+    else:
+        print('  - 跟我说 "LangChain 1.x create_agent 跟 ReAct 有什么区别"  （看 Thought/Action/Observation）')
     print('  - 用 --debug 启动，看每步 state 变化')
     print("  - 输入 quit / exit / 退出 结束")
     print()
@@ -343,7 +374,8 @@ def _repl(agent, config: dict, context: UserContext, *, show_updates: bool) -> N
             continue
 
         try:
-            stream_turn(agent, user_input, config, show_updates=show_updates, context=context)
+            stream_turn(agent, user_input, config, show_updates=show_updates,
+                        context=context, agent_type=agent_type)
         except Exception as e:
             # 堆栈进日志（可接 ELK / CloudWatch），终端只给用户一行可读提示
             logger.exception("[main] 本轮对话失败")

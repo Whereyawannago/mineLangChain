@@ -10,9 +10,10 @@
 现在的约定：
     - **入口脚本**（main.py / demos/* / evals/*）在最开头显式调用一次 :func:`bootstrap`；
     - **库内部**只读 ``os.environ``，不写；
-    - 唯一例外是 :func:`configure_hf_cache`：``HF_HOME`` 必须在 ``huggingface_hub`` 被
-      import **之前**生效（它在 import 期就把缓存根目录固化进模块常量）。而
-      ``langchain_core`` 会顺手把 ``transformers → huggingface_hub`` 拖进来，所以这个
+    - 唯一例外是 :func:`configure_hf_cache` / :func:`configure_hf_offline`：``HF_HOME`` 与
+      ``HF_HUB_OFFLINE`` 必须在 ``huggingface_hub`` 被 import **之前**生效（它在 import 期
+      就把这两个环境变量固化成模块常量）。而
+      ``langchain_core`` 会顺手把 ``transformers → huggingface_hub`` 拖进来，所以这两个
       调用被放在 ``agent/__init__.py`` 的最前面 —— 那里是本包任何 langchain import
       之前的最后一个时机。除此之外，import 期不写任何环境变量。
 
@@ -20,8 +21,9 @@
     PROJECT_ROOT, HF_CACHE_DIR, ENV_FILE   # 路径常量
     load_env()                             # 加载 .env（幂等）
     configure_hf_cache()                   # HF_HOME 指向项目内（幂等）
+    configure_hf_offline()                 # 模型已有缓存时默认离线，跳过 hub 联网校验（幂等）
     configure_logging()                    # 统一日志级别 / 格式（幂等）
-    bootstrap()                            # 上面三件事一把梭（幂等）
+    bootstrap()                            # 上面四件事一把梭（幂等）
 """
 
 from __future__ import annotations
@@ -44,6 +46,10 @@ ENV_FILE: Path = PROJECT_ROOT / ".env"
 
 _DEFAULT_LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s | %(message)s"
 _DEFAULT_LOG_LEVEL = "INFO"
+
+#: AGENT_HF_OFFLINE 手动开关的取值域（大小写不敏感）；不设置 = 自动探测
+_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
 
 
 def load_env(dotenv_path: str | Path | None = None, *, override: bool = False) -> bool:
@@ -85,6 +91,79 @@ def configure_hf_cache() -> str:
     value = os.environ["HF_HOME"]
     _warn_if_hf_cache_already_frozen(value)
     return value
+
+
+def configure_hf_offline() -> str:
+    """决定 ``huggingface_hub`` 是否离线运行；返回生效的 ``HF_HUB_OFFLINE`` 值。
+
+    背景：``HuggingFaceEmbeddings`` 按**仓库名**（而非本地路径）加载模型，即使
+    ``.huggingface/`` 缓存里已有完整权重，默认每次进程启动仍会向 hub 发 HEAD 请求
+    核对 revision —— 网络慢/不通时白白卡十几秒。离线模式直接跳过这步。
+
+    优先级（高 → 低）：
+      1. 进程环境已显式设 ``HF_HUB_OFFLINE``  —— 原样尊重，不覆盖；
+      2. ``AGENT_HF_OFFLINE=1/0``             —— 手动开关（可在 .env 里配，前提是
+         入口脚本在任何 langchain import 前调用了 ``bootstrap()``，见下方时序警告）；
+      3. 自动探测：项目缓存（``HF_HOME`` 下 ``hub/models--*/snapshots``）已有
+         完整模型快照 → 离线；没有 → 保持在线，让首次灌库 / 新机器仍能下载模型。
+
+    ⚠️ **时序要求与 ``HF_HOME`` 相同**：``huggingface_hub.constants`` 在 import 期就固化
+    ``HF_HUB_OFFLINE``，之后再改环境变量无效。权威调用点在 ``agent/__init__.py`` 顶部。
+
+    ⚠️ **离线 = 静默锁定缓存版本**：升级或新增 embedding 模型时，先临时设
+    ``AGENT_HF_OFFLINE=0``（或进程环境 ``HF_HUB_OFFLINE=0``）在线拉一次新权重，再恢复离线。
+
+    Returns:
+        生效的 ``HF_HUB_OFFLINE`` 值（"1" / "0"）。
+    """
+    if "HF_HUB_OFFLINE" in os.environ:
+        value = os.environ["HF_HUB_OFFLINE"]
+        _warn_if_hf_offline_already_frozen(value)
+        return value
+
+    raw = os.getenv("AGENT_HF_OFFLINE", "").strip().lower()
+    if raw in _TRUTHY:
+        want, reason = True, "AGENT_HF_OFFLINE 手动开启"
+    elif raw in _FALSY:
+        want, reason = False, "AGENT_HF_OFFLINE 手动关闭"
+    elif raw:
+        want, reason = _hf_models_cached(), f"AGENT_HF_OFFLINE 值无法识别（{raw!r}），退回自动探测"
+    else:
+        want, reason = _hf_models_cached(), "自动探测"
+
+    value = "1" if want else "0"
+    os.environ["HF_HUB_OFFLINE"] = value
+    logger.info("[bootstrap] HF 离线模式=%s（%s）", value, reason)
+    _warn_if_hf_offline_already_frozen(value)
+    return value
+
+
+def _hf_models_cached() -> bool:
+    """``HF_HOME`` 缓存下是否已有至少一个完整下载的模型快照。"""
+    hub = Path(os.environ.get("HF_HOME", str(HF_CACHE_DIR))) / "hub"
+    if not hub.is_dir():
+        return False
+    return any(
+        (snapshots := model / "snapshots").is_dir() and any(snapshots.iterdir())
+        for model in hub.glob("models--*")
+    )
+
+
+def _warn_if_hf_offline_already_frozen(expected: str) -> None:
+    """huggingface_hub 已 import 且固化的离线开关与本次期望值不一致时报警。"""
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is None:
+        return
+    frozen = getattr(constants, "HF_HUB_OFFLINE", None)
+    if frozen is None:
+        return
+    if bool(frozen) != (expected == "1"):
+        logger.warning(
+            "[bootstrap] HF_HUB_OFFLINE 设得太晚：huggingface_hub 已把离线模式固化为 %s，"
+            "环境变量里的 %s 不会生效。请在 import agent 之前设置 HF_HUB_OFFLINE / "
+            "AGENT_HF_OFFLINE。",
+            frozen, expected,
+        )
 
 
 def _warn_if_hf_cache_already_frozen(expected: str) -> None:
@@ -138,6 +217,7 @@ def bootstrap(
     """
     load_env(dotenv_path)
     configure_hf_cache()
+    configure_hf_offline()
     if with_logging:
         configure_logging(log_level)
     logger.debug("[bootstrap] done (project_root=%s)", PROJECT_ROOT)

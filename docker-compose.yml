@@ -1,0 +1,95 @@
+# =============================================================================
+# mineLangChain 生产编排 —— 对应 docs/上线部署计划.md 阶段 1/2/3
+#
+# 服务器目录假设（按实际部署，语料已在 /root/obsidianDoc）：
+#   /srv/langchain-agent/        ← git clone 到这里（本文件所在目录）
+#   /srv/langchain-agent/data/   ← 自动创建，持久化卷（chroma/sqlite/bm25）
+#   /root/obsidianDoc/           ← 语料（只读挂载进容器）
+#   /srv/langchain-agent/.env    ← 密钥文件，chmod 600，不进 git
+#
+# 首次上线顺序：
+#   1. 准备 .env（模板见文件末尾注释，含 ANTHROPIC_API_KEY / AGENT_SERVICE_TOKEN）
+#   2. docker compose build
+#   3. docker compose run --rm app uv run --frozen python demos/ingest_obsidian_notes.py
+#   4. docker compose up -d && docker compose logs -f app
+# =============================================================================
+
+services:
+  app:
+    build: .
+    image: mine-langchain-agent:latest
+    container_name: langchain-agent
+    restart: unless-stopped
+
+    ports:
+      # 安全组/防火墙务必把 8000 只放行你自己的出口 IP（部署计划 2.5）
+      - "8000:8000"
+
+    volumes:
+      # 所有持久状态（chroma_db / checkpoints.sqlite / store.sqlite / bm25 索引）
+      # 都落在这里，备份只备这一个目录。
+      - ./data:/app/data
+      # 语料只读挂载。AGENT_OBSIDIAN_ROOT 填的是【容器内路径】，不是宿主路径。
+      - /root/obsidianDoc:/app/corpus:ro
+
+    # 密钥来自服务器上的 .env（不进仓库、不进镜像）
+    env_file:
+      - .env
+
+    environment:
+      # 监听：容器内固定 0.0.0.0（外网暴露由 ports + 防火墙控制）
+      AGENT_SERVICE_HOST: "0.0.0.0"
+      AGENT_SERVICE_PORT: "8000"
+
+      # 鉴权：token 模式（dev 模式配 0.0.0.0 会被 validate() 警告"任何人可冒充"）
+      # AGENT_SERVICE_TOKEN 在 .env 里给值
+      AGENT_SERVICE_AUTH_MODE: "token"
+      # 前端页面与 API 同源（都从这台服务器 IP 打开），收敛掉缺省的 *
+      AGENT_SERVICE_CORS_ORIGINS: "http://43.163.231.79:8000"
+      # 你自己的 user_id 进 admin 白名单（admin = RAG 全库可见；缺省没人是 admin）
+      # AGENT_SERVICE_ADMIN_USER_IDS 在 .env 里给值
+
+      # 并发：同步 SqliteSaver 全进程共用一条连接，保持 1，别调大
+      # （要并发先换 AsyncSqliteSaver / PostgresSaver）
+      AGENT_SERVICE_MAX_CONCURRENCY: "1"
+
+      # RAG 数据源：容器内路径（见上方 volume 挂载）
+      AGENT_OBSIDIAN_ROOT: "/app/corpus"
+      # ACL：user 角色默认可见子目录。默认值是 "BackEndNote"（开发机 vault 结构）。
+      # "." = 整库可见。自用直接挂全集最省事；若将来多用户，改回具体子目录名。
+      AGENT_USER_ALLOWED_DIRS_RELATIVE: "."
+
+      # HF：镜像构建期已把模型烧进 /app/.huggingface，启动自动离线
+      # （agent.bootstrap.configure_hf_offline 探测到缓存即设 HF_HUB_OFFLINE=1）。
+      # 仅当升级/更换 embedding 模型时临时加 AGENT_HF_OFFLINE=0 重 build。
+      HF_HOME: "/app/.huggingface"
+
+    # 资源上限：torch 常驻几百 MB + BM25 全内存索引；CPU 推理 embedding
+    mem_limit: 2g
+    cpus: 2
+
+    healthcheck:
+      # slim 镜像没有 curl，用系统 python 探 /health（该端点无需 token）
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # 首次启动要加载 torch + 建索引，给足宽限期
+      start_period: 90s
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 服务器 .env 模板（部署计划 2.4，写完 chmod 600）：
+#
+#   ANTHROPIC_API_KEY=***
+#   ANTHROPIC_BASE_URL=...
+#   ANTHROPIC_MODEL=...
+#   ANTHROPIC_SUMMARY_MODEL=...
+#   AGENT_SERVICE_TOKEN=***
+#   AGENT_SERVICE_ADMIN_USER_IDS=my-self
+#   # 首次灌库后保持不变；换值 = BM25 索引签名全部失效重建
+#   AGENT_BM25_SIGNING_KEY=***
+# ─────────────────────────────────────────────────────────────────────────────
