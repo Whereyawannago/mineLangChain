@@ -4,12 +4,14 @@
 
   run_started    {run_id, thread_id, user_id, role, modes, debug_stream}
   token          {text}                      LLM 逐 token（debug_stream 时附 model）
+  reasoning_content {text}                   模型思考过程逐增量（与回答正文分开下发）；
+                                               模型未开思考模式时此事件不会出现
   tool_call      {name, args}                模型发起工具调用（args 是增量片段，可能半截）
   tool_progress  {data}                      工具内 get_stream_writer() 推的 custom 事件
   tool_result    {name, sources, count, text} 工具返回；search_docs 会带 artifact.sources
   state_update   {node, ...}                 仅 debug_stream=true（节点增量 / 消息数）
   interrupt      {action_requests, review_configs}  HITL 暂停，等 POST /resume
-  final          {answer, tools_used, sources, interrupted, action_requests, cancelled,
+  final          {answer, reasoning, tools_used, sources, interrupted, action_requests, cancelled,
                   turn_count, next, thread_id, run_id}
   error          {detail, error_type}        detail 是脱敏后的一行文本，堆栈只在服务端日志
   done           {}                          流的最后一条（正常 / 出错都会有）
@@ -33,6 +35,7 @@ KEEPALIVE = "_keepalive"
 EVENT_TYPES: tuple[str, ...] = (
     "run_started",
     "token",
+    "reasoning_content",
     "tool_call",
     "tool_progress",
     "tool_result",
@@ -88,6 +91,42 @@ def clip(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
     return text[:limit] + f"…(+{len(text) - limit})"
+
+
+def extract_thinking(msg: Any) -> str:
+    """AIMessageChunk → 思考过程增量文本；没有则 ''。
+
+    兼容三种实际存在过的形状（都是流式 chunk 上的增量，不是全量）：
+
+    1. content 块 ``{"type": "thinking", "thinking": "…"}`` —— langchain-anthropic
+       对 Anthropic thinking block 的原生表示（含流式 partial）；
+    2. content 块 ``{"type": "reasoning", "reasoning": "…"}`` —— 部分社区适配层；
+    3. ``additional_kwargs["reasoning_content"]`` —— ChatDeepSeek 及一堆 OpenAI
+       兼容代理把思考文本放这里（字符串）。
+
+    与 extract_text 同理：流式场景下每个 chunk 只带一小段，调用方自己累加。
+    """
+    parts: list[str] = []
+    content = getattr(msg, "content", None)
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "thinking":
+                text = block.get("thinking")
+            elif btype == "reasoning":
+                text = block.get("reasoning")
+            else:
+                continue
+            if isinstance(text, str) and text:
+                parts.append(text)
+    extra = getattr(msg, "additional_kwargs", None)
+    if isinstance(extra, dict):
+        rc = extra.get("reasoning_content")
+        if isinstance(rc, str) and rc:
+            parts.append(rc)
+    return "".join(parts)
 
 
 def serialize_message(msg: Any, *, clip_chars: int = 2000) -> dict[str, Any]:

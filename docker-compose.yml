@@ -41,13 +41,14 @@ services:
       AGENT_SERVICE_HOST: "0.0.0.0"
       AGENT_SERVICE_PORT: "8000"
 
-      # 鉴权：token 模式（dev 模式配 0.0.0.0 会被 validate() 警告"任何人可冒充"）
-      # AGENT_SERVICE_TOKEN 在 .env 里给值
-      AGENT_SERVICE_AUTH_MODE: "token"
+      # 鉴权：jwt 模式（React 前端登录体系，service/users.py + auth.py）。
+      # JWT_SECRET / SEED_USERS / ADMIN_USER_IDS 在 .env 里给值；
+      # 旧的裸 token 模式仍可把这里改回 "token" 继续使用。
+      AGENT_SERVICE_AUTH_MODE: "jwt"
       # 前端页面与 API 同源（都从这台服务器 IP 打开），收敛掉缺省的 *
       AGENT_SERVICE_CORS_ORIGINS: "http://43.163.231.79:8000"
-      # 你自己的 user_id 进 admin 白名单（admin = RAG 全库可见；缺省没人是 admin）
-      # AGENT_SERVICE_ADMIN_USER_IDS 在 .env 里给值
+      # admin = RAG 全库可见；账号表里的 role 需叠加此白名单才生效（两道门）
+      # AGENT_SERVICE_ADMIN_USER_IDS / AGENT_SERVICE_SEED_USERS 在 .env 里给值
 
       # 并发：同步 SqliteSaver 全进程共用一条连接，保持 1，别调大
       # （要并发先换 AsyncSqliteSaver / PostgresSaver）
@@ -88,8 +89,21 @@ services:
 #   ANTHROPIC_BASE_URL=...
 #   ANTHROPIC_MODEL=...
 #   ANTHROPIC_SUMMARY_MODEL=...
-#   AGENT_SERVICE_TOKEN=***
+#   # jwt 签名密钥（≥32 字符随机串；换密钥 = 全员重新登录，旧 token 全部作废）
+#   AGENT_SERVICE_JWT_SECRET=***
+#   # 初始账号（仅账号表为空时写入；格式 user:pass[:role]，分号分隔）
+#   AGENT_SERVICE_SEED_USERS=my-self:STRONG-PW:admin;guest:ANOTHER-PW
+#   # admin 白名单（与账号表 role 叠加生效；缺省没人是 admin）
 #   AGENT_SERVICE_ADMIN_USER_IDS=my-self
+#   # 账号库：线上 MySQL（服务器上先建库：CREATE DATABASE AgentDataBase CHARACTER SET utf8mb4;）
+#   # 表由应用启动时自动建；密码含特殊字符要 percent-encode（@ → %40，: → %3A）
+#   AGENT_SERVICE_MYSQL_DSN=mysql://agent_user:PW@127.0.0.1:3306/AgentDataBase
+#   # 不配此变量则回落容器内 data/users/users.sqlite（也行，只是账号状态在容器卷里）
+#   # 旧裸 token 模式（AUTH_MODE=token 时才需要）
+#   # AGENT_SERVICE_TOKEN=***
 #   # 首次灌库后保持不变；换值 = BM25 索引签名全部失效重建
 #   AGENT_BM25_SIGNING_KEY=***
+#
+# ⚠️ 改过任何 AGENT_SERVICE_* 变量后：docker compose up -d --force-recreate app
+#    （env 是容器创建时注入的，restart 不会重读 —— 踩过）
 # ─────────────────────────────────────────────────────────────────────────────

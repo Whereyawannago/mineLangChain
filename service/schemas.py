@@ -30,6 +30,29 @@ class ChatRequest(BaseModel):
     debug_stream: bool = False
 
 
+class LoginRequest(BaseModel):
+    """POST /api/login 的请求体。全服务唯一允许在 body 里带“身份相关字段”的端点
+    —— 这里是**凭据**而不是身份：身份（user_id/role）只出现在响应里签好的 token 中。"""
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class LoginResponse(BaseModel):
+    token: str = Field(description="HS256 签名的 JWT，后续请求放 Authorization: Bearer")
+    user_id: str
+    role: str = Field(description="服务端账号表给出的角色（已过 admin 白名单）")
+    expires_in: int = Field(description="token 有效期秒数")
+
+
+class MeResponse(BaseModel):
+    """GET /api/me —— 前端刷新页面后用 token 恢复会话身份。"""
+
+    user_id: str
+    role: str
+    auth_mode: str
+
+
 class Decision(BaseModel):
     """对一条 action_request 的审批决策。"""
 

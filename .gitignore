@@ -43,12 +43,18 @@ env/
 # Claude Code（本地配置 + 自动安装的 skills，不提交）
 .claude/
 
+# Qoder IDE 本地数据（会话计划等，不提交）
+.qoder/
+
 # RAG（本地 Chroma 向量库 + HuggingFace 模型缓存，不上传）
 data/
 .huggingface/
 
 # Eval 运行产物（golden 标签保留，跑出来的结果不提交）
 evals/results/
+
+# Node（web/ 前端）：依赖不进库；web/package-lock.json **要提交**（Docker 构建 npm ci 依赖它）
+node_modules/
 
 # 本地临时标记
 .prod

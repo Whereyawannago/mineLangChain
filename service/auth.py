@@ -13,26 +13,38 @@ user_id / thread_id / role 三者都必须来自**鉴权后的请求上下文**�
   * 操作已有 thread（resume / 读状态 / 删会话）必须校验归属，否则靠猜 thread_id
     就能读写别人的短期记忆 —— 里面可能装着上一轮检索到的私有笔记。
 
-两种模式：
+三种模式：
   dev    身份取 X-User-Id / X-Role 头，缺省回落 AGENT_SERVICE_DEFAULT_USER_ID。
          只适合本机 / 内网调试：客户端说自己是谁就是谁。
   token  必须带 Authorization: Bearer <AGENT_SERVICE_TOKEN>。通过后 X-User-Id 表示
          「代谁办事」（网关代传终端用户），但角色仍受白名单约束。
+  jwt    必须带 Authorization: Bearer <登录签发的 JWT>（POST /api/login 换取）。
+         user_id / role 都出自**验签通过的 claims**，客户端无法自报身份；
+         admin 仍叠加 AGENT_SERVICE_ADMIN_USER_IDS 白名单（token 里写 admin 不算）。
 
-接真实用户体系（OAuth / JWT / 网关头签名）时，只改 resolve_identity() 一处。
+已知边界（内网学习项目的务实取舍，对外注册系统上线前必须补）：
+  * /api/login 无限流 / 无失败锁定 —— 密码可被暴破，靠强密码 + 网络层收敛兑；
+  * JWT 签发即不可撤回（改密码 / 删号到 exp 前仍有效），12h 短有效期是缓解。
+
+接真实用户体系（OAuth / 第三方 JWT / 网关头签名）时，只改 resolve_identity() 一处。
 """
 from __future__ import annotations
 
 import hmac
 import logging
+import time
 
+import jwt as pyjwt
 from fastapi import HTTPException, Request
 
 from agent.context import ROLE_ADMIN, ROLE_USER, VALID_ROLES, Role, UserContext, new_thread_id
 
-from .config import AUTH_DEV, AUTH_TOKEN, ServiceConfig
+from .config import AUTH_DEV, AUTH_JWT, AUTH_TOKEN, ServiceConfig
 
 logger = logging.getLogger(__name__)
+
+#: 只接受显式登记的签名算法；绝不给 HS256 以外的算法留门（alg=none 那类攻击）。
+_JWT_ALGORITHMS = ["HS256"]
 
 
 class Identity:
@@ -49,27 +61,59 @@ class Identity:
 
 
 def assert_supported_auth_mode(cfg: ServiceConfig) -> None:
-    """启动即失败：auth_mode 拼错不该等到第一个请求进来才 500。"""
-    if cfg.auth_mode not in (AUTH_DEV, AUTH_TOKEN):
+    """启动即失败：auth_mode 拼错 / jwt 模式缺密钥，都不该等到第一个请求进来才 500。"""
+    if cfg.auth_mode not in (AUTH_DEV, AUTH_TOKEN, AUTH_JWT):
         raise RuntimeError(
             f"AGENT_SERVICE_AUTH_MODE={cfg.auth_mode!r} 不支持，"
-            f"只能是 {AUTH_DEV!r} 或 {AUTH_TOKEN!r}"
+            f"只能是 {AUTH_DEV!r} / {AUTH_TOKEN!r} / {AUTH_JWT!r}"
         )
+    # jwt 模式缺密钥是「签发必错、验签必过不了」的双重故障，fail-closed 拒启。
+    if cfg.auth_mode == AUTH_JWT and not cfg.jwt_secret:
+        raise RuntimeError(f"auth_mode={AUTH_JWT!r} 必须配置 AGENT_SERVICE_JWT_SECRET")
+
+
+def make_access_token(cfg: ServiceConfig, *, user_id: str, role: Role) -> tuple[str, int]:
+    """登录成功后签发 JWT。返回 (token, 有效期秒)；role 必须是已过白名单校验的值。"""
+    now = int(time.time())
+    payload = {"sub": user_id, "role": role, "iat": now, "exp": now + cfg.jwt_expire_seconds}
+    token = pyjwt.encode(payload, cfg.jwt_secret, algorithm="HS256")
+    # pyjwt 2 返回 str，但类型标注宽容，回源码防拼接差异
+    return str(token), cfg.jwt_expire_seconds
+
+
+def _bearer_value(request: Request) -> str:
+    auth_header = request.headers.get("Authorization", "")
+    return auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
 
 
 def resolve_identity(request: Request, cfg: ServiceConfig) -> Identity:
-    """从请求头解析身份。鉴权失败抛 401；角色越权静默降级并记 WARNING。"""
+    """从请求解析身份。鉴权失败抛 401；角色越权静默降级并记 WARNING。"""
     headers = request.headers
 
     if cfg.auth_mode == AUTH_TOKEN:
-        auth_header = headers.get("Authorization", "")
-        expected = f"Bearer {cfg.token}"
         # compare_digest：普通 != 会因短路比较泄漏 token 长度/前缀信息
-        if not cfg.token or not hmac.compare_digest(auth_header, expected):
+        if not cfg.token or not hmac.compare_digest(request.headers.get("Authorization", ""),
+                                                    f"Bearer {cfg.token}"):
             raise HTTPException(status_code=401, detail="缺少或错误的 Authorization Bearer token")
-
-    user_id = (headers.get("X-User-Id") or cfg.default_user_id).strip() or cfg.default_user_id
-    role = (headers.get("X-Role") or "").strip().lower()
+        user_id = (headers.get("X-User-Id") or cfg.default_user_id).strip() or cfg.default_user_id
+        role = (headers.get("X-Role") or "").strip().lower()
+    elif cfg.auth_mode == AUTH_JWT:
+        # 身份只出自验签通过的 claims —— X-User-Id / X-Role 头在本模式下完全不被读取。
+        token = _bearer_value(request)
+        if not token:
+            raise HTTPException(status_code=401, detail="缺少 Authorization Bearer <jwt>")
+        try:
+            claims = pyjwt.decode(token, cfg.jwt_secret, algorithms=_JWT_ALGORITHMS)
+        except pyjwt.PyJWTError:
+            # 过期/签名错/格式非法统一 401，不回细分原因（不给探活者信息）
+            raise HTTPException(status_code=401, detail="token 无效或已过期，请重新登录") from None
+        user_id = str(claims.get("sub") or "").strip()
+        if not user_id:
+            raise HTTPException(status_code=401, detail="token 缺少 sub 声明")
+        role = str(claims.get("role") or "").strip().lower()
+    else:  # AUTH_DEV
+        user_id = (headers.get("X-User-Id") or cfg.default_user_id).strip() or cfg.default_user_id
+        role = (headers.get("X-Role") or "").strip().lower()
 
     if role not in VALID_ROLES:
         if role:
@@ -87,6 +131,7 @@ def build_context(request: Request, cfg: ServiceConfig, *, session_id: str | Non
 
     客户端只给 session_id（自己那侧的会话标识），**不给 thread_id** —— thread_id 由服务端
     用鉴权后的 user_id 拼出来，这样它在结构上就不可能指向别人的会话。
+    jwt 模式下 user_id 出自 token claims，这个派生因此链到了登录体系上。
     """
     identity = resolve_identity(request, cfg)
     return UserContext(

@@ -17,6 +17,8 @@
     ANTHROPIC_TEMPERATURE    采样温度，默认不传（用 SDK 默认）；摘要模型强制 0
     ANTHROPIC_TIMEOUT        请求超时秒数，默认 60
     ANTHROPIC_MAX_RETRIES    SDK 层重试次数，默认 2
+    ANTHROPIC_THINKING       可选；"1"/"true"/"yes"/"on" 开启思考模式（需端点支持，默认关）；
+                             预算 ANTHROPIC_THINKING_BUDGET（默认 2048，必须 < max_tokens）
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ DEFAULT_SUMMARY_MAX_TOKENS = 1024
 DEFAULT_TIMEOUT = 60.0
 #: SDK 层重试次数（覆盖 429 / 5xx / 连接错误）。
 DEFAULT_MAX_RETRIES = 2
+#: 思考模式预算 tokens（仅在 ANTHROPIC_THINKING=1 时生效）
+DEFAULT_THINKING_BUDGET = 2048
 
 
 def _env_float(name: str, default: float) -> float:
@@ -133,6 +137,21 @@ def build_llm(
         model_name, resolved_max_tokens, resolved_timeout, resolved_retries,
         kwargs.get("temperature", "<sdk-default>"),
     )
+    # 思考模式：需要额外参数（budget_tokens < max_tokens）且 temperature=1
+    # 若代理不支持会直接报错，所以默认关闭。Anthropic 官方要求：max_tokens > budget_tokens
+    # 且 temperature=1（否则可能忽略思考块或返回错误）。
+    thinking_raw = (os.getenv("ANTHROPIC_THINKING") or "").strip().lower()
+    if thinking_raw in ("1", "true", "yes", "on"):
+        budget = _env_int("ANTHROPIC_THINKING_BUDGET", DEFAULT_THINKING_BUDGET)
+        if budget >= resolved_max_tokens:
+            raise RuntimeError(f"ANTHROPIC_THINKING_BUDGET({budget}) 必须小于 max_tokens({resolved_max_tokens})")
+        if resolved_temperature is None:
+            resolved_temperature = 1.0
+            kwargs["temperature"] = 1.0  # 上面的 kwargs 赋值已跑完，这里得补写一次
+        elif abs(resolved_temperature - 1.0) > 1e-6:
+            raise RuntimeError(f"ANTHROPIC_THINKING 开启时 temperature 必须为 1.0（当前 {resolved_temperature}）")
+        kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        logger.info("[llm] 已启用思考模式 budget_tokens=%d", budget)
     return ChatAnthropic(**kwargs)
 
 

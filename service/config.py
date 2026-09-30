@@ -8,8 +8,13 @@
   AGENT_SERVICE_MAX_CONCURRENCY                  同时在跑的 run 数（默认 1，见下）
   AGENT_SERVICE_QUEUE_TIMEOUT                    抢闸门的排队超时秒（默认 60）
   AGENT_SERVICE_CANCEL_GRACE_SECONDS             断开后等 worker 线程收尾的上限（默认 30）
-  AGENT_SERVICE_AUTH_MODE                        dev（默认）| token
+  AGENT_SERVICE_AUTH_MODE                        dev（默认）| token | jwt
   AGENT_SERVICE_TOKEN                            token 模式的 Bearer 值（必填）
+  AGENT_SERVICE_JWT_SECRET                       jwt 模式 HS256 签名密钥（必填）
+  AGENT_SERVICE_JWT_EXPIRE_SECONDS               jwt 有效期秒（默认 43200 = 12h）
+  AGENT_SERVICE_USERS_DB                         sqlite 账号库路径（缺省 data/users/users.sqlite；配了 DSN 则忽略）
+  AGENT_SERVICE_MYSQL_DSN                        MySQL 连接串（mysql://user:pass@host:port/db；为空则用 sqlite）
+  AGENT_SERVICE_SEED_USERS                       初始账号 user:pass[:role];...（仅空表写入）
   AGENT_SERVICE_CORS_ORIGINS                     逗号分隔；缺省 *
   AGENT_SERVICE_DEFAULT_USER_ID                  dev 模式兜底 user（默认 local-dev）
   AGENT_SERVICE_ADMIN_USER_IDS                   允许持有 admin 角色的 user 白名单（逗号分隔）
@@ -30,9 +35,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-#: 鉴权模式常量。auth.py 从这里取，不要在别处再写字面量 "dev"/"token"（会漂）。
+#: 鉴权模式常量。auth.py 从这里取，不要在别处再写字面量 "dev"/"token"/"jwt"（会漂）。
 AUTH_DEV = "dev"
 AUTH_TOKEN = "token"
+AUTH_JWT = "jwt"
 
 _LOCALHOSTS = ("127.0.0.1", "localhost", "::1")
 
@@ -57,6 +63,11 @@ class ServiceConfig:
     cancel_grace_seconds: int = 30
     auth_mode: str = AUTH_DEV
     token: str = ""
+    jwt_secret: str = ""
+    jwt_expire_seconds: int = 43200
+    users_db: str = ""
+    mysql_dsn: str = ""
+    seed_users: str = ""
     cors_origins: tuple[str, ...] = field(default_factory=lambda: ("*",))
     default_user_id: str = "local-dev"
     admin_user_ids: str = ""
@@ -78,6 +89,11 @@ class ServiceConfig:
             cancel_grace_seconds=_int_env("AGENT_SERVICE_CANCEL_GRACE_SECONDS", 30),
             auth_mode=(os.getenv("AGENT_SERVICE_AUTH_MODE") or AUTH_DEV).strip().lower(),
             token=(os.getenv("AGENT_SERVICE_TOKEN") or "").strip(),
+            jwt_secret=(os.getenv("AGENT_SERVICE_JWT_SECRET") or "").strip(),
+            jwt_expire_seconds=_int_env("AGENT_SERVICE_JWT_EXPIRE_SECONDS", 43200),
+            users_db=(os.getenv("AGENT_SERVICE_USERS_DB") or "").strip(),
+            mysql_dsn=(os.getenv("AGENT_SERVICE_MYSQL_DSN") or "").strip(),
+            seed_users=(os.getenv("AGENT_SERVICE_SEED_USERS") or "").strip(),
             cors_origins=origins,
             default_user_id=(os.getenv("AGENT_SERVICE_DEFAULT_USER_ID") or "local-dev").strip(),
             admin_user_ids=(os.getenv("AGENT_SERVICE_ADMIN_USER_IDS") or "").strip(),
@@ -93,6 +109,16 @@ class ServiceConfig:
         problems: list[str] = []
         if self.auth_mode == AUTH_TOKEN and not self.token:
             problems.append(f"auth_mode={AUTH_TOKEN} 但没配 AGENT_SERVICE_TOKEN：所有请求都会 401。")
+        if self.auth_mode == AUTH_JWT and not self.jwt_secret:
+            problems.append(
+                f"auth_mode={AUTH_JWT} 但没配 AGENT_SERVICE_JWT_SECRET：签发/验签都无法进行。"
+                "（启动门会在 assert_supported_auth_mode 直接拒，不会带病上线。）"
+            )
+        if "*" in self.cors_origins and self.auth_mode == AUTH_JWT:
+            problems.append(
+                "CORS 为 * 且开了 jwt 鉴权：任意网页都能拿用户浏览器里的 token 跨源发请求。"
+                "对外请收敛 AGENT_SERVICE_CORS_ORIGINS。"
+            )
         if "*" in self.cors_origins and self.auth_mode == AUTH_TOKEN:
             problems.append(
                 "CORS 为 * 且开了 token 鉴权：任意网页都能带着 token 起 run，"

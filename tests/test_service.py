@@ -338,8 +338,9 @@ def test_build_failure_keeps_health_503_and_stays_sanitized():
 
 
 def test_index_serves_debug_page():
+    """旧调试台保留在 /static/index.html（根路径已让给 React 产物，见 app.py 的 index）。"""
     with client_for() as (client, _):
-        resp = client.get("/")
+        resp = client.get("/static/index.html")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/html")
 

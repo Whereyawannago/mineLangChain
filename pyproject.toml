@@ -18,6 +18,11 @@ dependencies = [
     "sentence-transformers>=6.0.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
+    # jwt 鉴权模式（service/auth.py）：登录签发 / 请求验签，只用到 HS256。
+    "pyjwt>=2.9.0",
+    # 账号库 MySQL 形态（service/users.py，配了 AGENT_SERVICE_MYSQL_DSN 才连）：
+    # 纯 Python 驱动，无编译 wheel 问题；sqlite 回落路径不依赖它运行。
+    "pymysql>=1.1.0",
 ]
 
 [dependency-groups]

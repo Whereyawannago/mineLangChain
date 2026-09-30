@@ -2,7 +2,9 @@
 
 路由：
   GET    /health                      就绪探针（未构建完 → 503）
-  GET    /                            自带调试页面（service/static/index.html）
+  POST   /api/login                   登录（账号表验证 → 签发 JWT；不鉴权、不依赖 agent）
+  GET    /api/me                      当前身份（前端刷新后用 token 恢复会话）
+  GET    /                            React 产物（web/dist）或自带调试页（service/static）
   POST   /run/stream                  流式对话（SSE）
   POST   /run                         非流式对话（JSON；失败 → 500 + JSON 体）
   POST   /resume                      恢复 HITL 中断（SSE）
@@ -46,25 +48,37 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from agent import bootstrap, build_agent
-from agent.context import backend_name
+from agent.context import ROLE_ADMIN, ROLE_USER, backend_name
 from agent.llm import DEFAULT_MODEL
 
-from .auth import assert_supported_auth_mode, build_context, context_for_thread
+from .auth import (
+    assert_supported_auth_mode,
+    build_context,
+    context_for_thread,
+    make_access_token,
+    resolve_identity,
+)
 from .config import ServiceConfig
 from .events import EVENT_TYPES, serialize_message
 from .runner import AgentRunner, resume_command
 from .schemas import (
     ChatRequest,
     HealthResponse,
+    LoginRequest,
+    LoginResponse,
+    MeResponse,
     ResumeRequest,
     RunResponse,
     ThreadHistoryResponse,
     ThreadStateResponse,
 )
+from .users import UserStoreBase, build_user_store
 
 logger = logging.getLogger(__name__)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+#: React 19 前端（web/）的生产构建产物。存在则接管根路径，不存在（未 build）回退调试页。
+_WEB_DIST = Path(__file__).resolve().parents[1] / "web" / "dist"
 
 #: SSE 响应头。X-Accel-Buffering 少了它，nginx 默认 proxy_buffering on 会把整段流
 #: 缓冲到结束才吐 —— 表现为「流式失效」，且极难定位（实测过响应头里两个都是 None）。
@@ -100,27 +114,44 @@ def create_app(
     *,
     agent: Any = None,
     builder: Callable[[], Any] = build_agent,
+    user_store: UserStoreBase | None = None,
 ) -> FastAPI:
     """构造 FastAPI 应用。
 
     Args:
-        cfg:     缺省读环境变量。
-        agent:   预构建的 agent —— **测试注入点**。传了就完全跳过构建，于是协议/鉴权/取消
-                 这些测试完全离线（不需要 API key、磁盘、HF 模型）。这正是
-                 tests/conftest.py 用占位 key 的前提。
-        builder: 构建 agent 的可调用对象，缺省 build_agent。测试用它注入「慢构建 / 构建失败」
-                 来验证未就绪期间的 503 —— 真 build_agent() 要拉 torch，几十秒起步，
-                 拿它测就绪门等于把单测变成分钟级。
+        cfg:        缺省读环境变量。
+        agent:      预构建的 agent —— **测试注入点**。传了就完全跳过构建，于是协议/鉴权/取消
+                    这些测试完全离线（不需要 API key、磁盘、HF 模型）。这正是
+                    tests/conftest.py 用占位 key 的前提。
+        builder:    构建 agent 的可调用对象，缺省 build_agent。测试用它注入「慢构建 / 构建失败」
+                    来验证未就绪期间的 503 —— 真 build_agent() 要拉 torch，几十秒起步，
+                    拿它测就绪门等于把单测变成分钟级。
+        user_store: 账号库 —— 测试注入点（sqlite 指到 tmp_path）。缺省由
+                    build_user_store 决定：配了 AGENT_SERVICE_MYSQL_DSN 连线上 MySQL，
+                    否则回落本机 sqlite。登录不依赖 agent，但建连/建表延到首次
+                    使用（见 _ensure_store） —— 应用构造本身永远不碰库。
     """
     cfg = cfg or ServiceConfig.from_env()
     # 配置错误在启动时炸，不要等第一个请求进来才 500
     assert_supported_auth_mode(cfg)
+
+    # 账号库**惰性**实例化：dev 模式的存量测试从不碰 /api/login，不该因为建应用就
+    # 去连库（sqlite 会在仓库 data/ 下写文件；MySQL 会真建连）。Dsn 配了连 MySQL，
+    # 没配回落 sqlite（conftest 把记忆后端强制进内存同理）。
+    _store_box: list[UserStoreBase | None] = [user_store]
+
+    def _ensure_store() -> UserStoreBase:
+        if _store_box[0] is None:
+            _store_box[0] = build_user_store(cfg.mysql_dsn, cfg.users_db)
+        return _store_box[0]
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         bootstrap()  # 入口引导：.env → HF 缓存 → 日志（幂等，见 agent/bootstrap.py）
         for problem in cfg.validate():
             logger.warning("[service] 配置提醒：%s", problem)
+        # seed 只在表为空时写入：重启不覆盖运行期改过的密码（见 users.py）。
+        _ensure_store().seed_from_spec(cfg.seed_users)
         app.state.agent = None
         app.state.build_error = None  # 构建失败的异常类名（完整堆栈只进日志）
         runner = AgentRunner(None, cfg)
@@ -160,6 +191,7 @@ def create_app(
     app.state.cfg = cfg
     app.state.agent = None
     app.state.runner = None
+    app.state.user_store = user_store  # 可能为 None（惰性），登录时会补齐
     # 必须在 create_app 时就初始化，不能只靠 lifespan：lifespan 没跑（探针抢在 startup 前、
     # 或 TestClient 不进 with）时 /health 会因 AttributeError 变成 500，而不是该有的 503。
     app.state.build_error = None
@@ -178,6 +210,9 @@ def create_app(
 
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
+    # React 产物的哈希资源（js/css）：只挂 assets/ 子目录，不把整个 dist 暴露成静态树。
+    if (_WEB_DIST / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_WEB_DIST / "assets")), name="react-assets")
 
     # ─────────────────────────── 内部辅助 ───────────────────────────
 
@@ -223,10 +258,42 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     def index() -> Any:
+        # 优先级：React 生产构建 > 旧版单文件调试台（/static/index.html 仍可直接访问）
+        web_index = _WEB_DIST / "index.html"
+        if web_index.is_file():
+            return FileResponse(str(web_index))
         index_file = _STATIC_DIR / "index.html"
         if index_file.is_file():
             return FileResponse(str(index_file))
         return {"message": "mineLangChain service", "docs": "/docs", "health": "/health"}
+
+    # ─────────────────────────── 登录 ───────────────────────────
+
+    @app.post("/api/login", response_model=LoginResponse)
+    def login(body: LoginRequest) -> LoginResponse:
+        """账号表验证 → 签发 JWT。
+
+        故意不碰 agent 就绪门（不用 _runner/_compiled）：构建几十秒期间也应该能登录，
+        前端进对话页后再自行轮询 /health 决定能不能发消息。
+        dev/token 模式下也可用（方便同一套前端本地联调），但身份链路的权威入口是 jwt 模式。
+        """
+        role = _ensure_store().verify(body.username, body.password)
+        if role is None:
+            # 不区分“用户不存在 / 密码错”（防枚举），也不写哪一半错了
+            logger.warning("[auth] 登录失败 username=%r", body.username)
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        # 角色以白名单为准：账号表写了 admin 但不在白名单 → 签发的就是 user
+        # （签发时定死，resolve_identity 里的降级只是第二道门）。
+        granted = role if (role != ROLE_ADMIN or body.username in cfg.admin_ids()) else ROLE_USER
+        token, expires_in = make_access_token(cfg, user_id=body.username, role=granted)
+        logger.info("[auth] 登录成功 user=%s role=%s expires_in=%d", body.username, granted, expires_in)
+        return LoginResponse(token=token, user_id=body.username, role=granted, expires_in=expires_in)
+
+    @app.get("/api/me", response_model=MeResponse)
+    def me(request: Request) -> MeResponse:
+        """当前身份 —— 前端刷新后用 localStorage 里的 token 恢复会话。"""
+        identity = resolve_identity(request, cfg)
+        return MeResponse(user_id=identity.user_id, role=identity.role, auth_mode=cfg.auth_mode)
 
     # ─────────────────────────── 对话 ───────────────────────────
 
@@ -360,5 +427,15 @@ def create_app(
         delete_thread(thread_id)
         logger.info("[service] 已删除 thread=%s", thread_id)
         return {"deleted": thread_id}
+
+    # ─────────────────── React SPA 回退（仅当已构建产物）───────────────────
+    # BrowserRouter 的 /login /chat 硬刷新会打到服务端；除已注册路由外的一切 GET
+    # 都回 index.html 交给前端路由。注册在所有路由**之后**，FastAPI 按注册序匹配，
+    # 不会遮蔽上面的 API；未命中的 API 路径从 404 JSON 变成 SPA 页是可接受的代价
+    # （/docs 里能区分，且旧调试台在 /static/index.html 直链保留）。
+    if (_WEB_DIST / "index.html").is_file():
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa_fallback(full_path: str) -> FileResponse:
+            return FileResponse(str(_WEB_DIST / "index.html"))
 
     return app

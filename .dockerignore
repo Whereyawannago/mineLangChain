@@ -36,6 +36,10 @@ data/
 tests/
 evals/results/
 
+# 前端：源码 + lock 进上下文；本机构建产物与依赖不进（镜像里由 web-build 阶段重建）
+web/node_modules/
+web/dist/
+
 # 语料在服务器侧通过 volume 只读挂载，不打进镜像
 corpus/
 

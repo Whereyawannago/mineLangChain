@@ -42,6 +42,7 @@ from .events import (
     KEEPALIVE,
     clip,
     extract_text,
+    extract_thinking,
     keepalive_frame,
     serialize_message,
     sse_frame,
@@ -152,6 +153,7 @@ class AgentRunner:
     ) -> dict[str, Any]:
         """非流式：把同一套结构化事件聚合成 dict（给脚本 / evals / 不想解析 SSE 的调用方）。"""
         answer: list[str] = []
+        thinking: list[str] = []
         sources: list[str] = []
         tools_used: list[str] = []
         action_requests: list[dict[str, Any]] = []
@@ -170,6 +172,8 @@ class AgentRunner:
                 run_id = data.get("run_id")
             elif name == "token":
                 answer.append(data.get("text") or "")
+            elif name == "reasoning_content":
+                thinking.append(data.get("text") or "")
             elif name == "tool_call":
                 if data.get("name"):
                     tools_used.append(data["name"])
@@ -186,6 +190,7 @@ class AgentRunner:
             "thread_id": thread_id,
             "run_id": run_id,
             "answer": final.get("answer") or "".join(answer),
+            "thinking": final.get("reasoning") or "".join(thinking),
             "turn_count": final.get("turn_count"),
             "tools_used": final.get("tools_used") or tools_used,
             "sources": sources,
@@ -285,6 +290,7 @@ class AgentRunner:
         sentinel = object()
 
         tokens: list[str] = []
+        reasoning: list[str] = []
         tools_used: list[str] = []
         sources: list[str] = []
         action_requests: list[dict[str, Any]] = []
@@ -344,6 +350,7 @@ class AgentRunner:
                     debug_stream=debug_stream,
                     clip_chars=self._cfg.clip_chars,
                     tokens=tokens,
+                    reasoning=reasoning,
                     tools_used=tools_used,
                     sources=sources,
                     action_requests=action_requests,
@@ -357,6 +364,7 @@ class AgentRunner:
                 "run_id": run_id,
                 "thread_id": thread_id,
                 "answer": clip("".join(tokens), self._cfg.clip_chars),
+                "reasoning": clip("".join(reasoning), self._cfg.clip_chars),
                 "tools_used": tools_used,
                 "sources": sources,
                 "interrupted": bool(action_requests),
@@ -396,6 +404,7 @@ class AgentRunner:
         debug_stream: bool,
         clip_chars: int,
         tokens: list[str],
+        reasoning: list[str],
         tools_used: list[str],
         sources: list[str],
         action_requests: list[dict[str, Any]],
@@ -407,9 +416,15 @@ class AgentRunner:
             # 那是个代理条件，换个消息类型就可能把工具消息的正文当成助手回答推给前端。
             if getattr(chunk, "type", None) != "AIMessageChunk":
                 return []
+            out: list[tuple[str, Any]] = []
+            # 思考增量先于正文下发：前端按到达顺序渲染，思考框会先于回答气泡出现。
+            thinking_text = extract_thinking(chunk)
+            if thinking_text:
+                reasoning.append(thinking_text)
+                out.append(("reasoning_content", {"text": thinking_text}))
             text = extract_text(getattr(chunk, "content", ""))
             if not text:
-                return []
+                return out
             tokens.append(text)
             data: dict[str, Any] = {"text": text}
             if debug_stream and isinstance(meta, dict):
@@ -418,7 +433,8 @@ class AgentRunner:
                 # 这条目前**未验证**，所以只暴露证据、不擅自按模型名过滤（误杀更糟）。
                 data["model"] = meta.get("ls_model_name")
                 data["node"] = meta.get("langgraph_node")
-            return [("token", data)]
+            out.append(("token", data))
+            return out
 
         if mode == "custom":
             # 目前只有 slow_lookup 用 get_stream_writer 推进度（agent/tools.py），
