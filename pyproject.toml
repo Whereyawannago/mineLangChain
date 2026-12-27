@@ -16,6 +16,8 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "rank-bm25>=0.2.2",
     "sentence-transformers>=6.0.0",
+    # 显式声明 torch 以便下方 [tool.uv.sources] 在 Linux 下定向到 pytorch-cpu 源
+    "torch>=2.0.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     # jwt 鉴权模式（service/auth.py）：登录签发 / 请求验签，只用到 HS256。
@@ -32,6 +34,18 @@ dev = [
     # 不是可选的：少了它 import fastapi.testclient 直接报错。
     "httpx>=0.27.0",
 ]
+
+[tool.uv.sources]
+# Linux 生产镜像仅用 CPU 推理 embedding；将 Linux 下的 torch 显式锁定到 PyTorch CPU 源，
+# 避免拉取 ~5GB 的 nvidia-*/cuda-toolkit/triton GPU 运行库（Windows/macOS 保持 PyPI 默认）。
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

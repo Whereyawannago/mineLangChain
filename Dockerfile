@@ -41,10 +41,8 @@ ENV PYTHONUNBUFFERED=1 \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 # ── 依赖层：先只拷 lock，代码频繁改动不触发重装依赖 ──
-# 注意：uv.lock 是跨平台 universal lock，Linux 上会解析到 PyPI 的 torch 默认 wheel
-# （自带 CUDA 运行库，镜像会大 ~3-4GB）。磁盘紧张的机器可在 sync 之后追加：
-#   RUN .venv/bin/python -m pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cpu
-# 但这偏离 lock 的哈希锁定，属于知情选择，别当默认做法。
+# pyproject.toml 已将 Linux 下的 torch 显式锁定到 pytorch-cpu 源（见 [tool.uv.sources]），
+# 避免拉取 ~5GB 的 CUDA/NVIDIA GPU 运行库，同时保留 uv.lock 完整哈希校验。
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
