@@ -74,6 +74,7 @@ def build_llm(
     temperature: float | None = None,
     timeout: float | None = None,
     max_retries: int | None = None,
+    enable_thinking: bool | None = None,
 ) -> ChatAnthropic:
     """构造一个指向 Anthropic 兼容端点（默认 minimax 代理）的 ChatAnthropic 实例。
 
@@ -140,8 +141,14 @@ def build_llm(
     # 思考模式：需要额外参数（budget_tokens < max_tokens）且 temperature=1
     # 若代理不支持会直接报错，所以默认关闭。Anthropic 官方要求：max_tokens > budget_tokens
     # 且 temperature=1（否则可能忽略思考块或返回错误）。
-    thinking_raw = (os.getenv("ANTHROPIC_THINKING") or "").strip().lower()
-    if thinking_raw in ("1", "true", "yes", "on"):
+    # 允许调用方显式传 enable_thinking=False（例如摘要模型），避免被全局
+    # ANTHROPIC_THINKING=1 误伤导致启动崩溃。
+    if enable_thinking is None:
+        thinking_raw = (os.getenv("ANTHROPIC_THINKING") or "").strip().lower()
+        thinking_enabled = thinking_raw in ("1", "true", "yes", "on")
+    else:
+        thinking_enabled = bool(enable_thinking)
+    if thinking_enabled:
         budget = _env_int("ANTHROPIC_THINKING_BUDGET", DEFAULT_THINKING_BUDGET)
         if budget >= resolved_max_tokens:
             raise RuntimeError(f"ANTHROPIC_THINKING_BUDGET({budget}) 必须小于 max_tokens({resolved_max_tokens})")
@@ -161,10 +168,12 @@ def build_summary_llm() -> ChatAnthropic:
     用法：SummarizationMiddleware 触发时会调这个模型压缩老消息。
     摘要任务对推理深度要求低、对延迟和价格敏感——和主对话模型解耦后可以独立切换。
 
-    与主对话模型的三点差异（都是刻意的）：
+    与主对话模型的四点差异（都是刻意的）：
       - 默认模型换成 Haiku（便宜、快）；
       - ``temperature=0``：摘要是确定性任务，不需要创造性，也便于回归对比；
-      - ``max_tokens`` 压到 1024：摘要本身就该短。
+      - ``max_tokens`` 压到 1024：摘要本身就该短；
+      - ``enable_thinking=False``：摘要不需要思考模式，也避免开启全局
+        ``ANTHROPIC_THINKING=1`` 时与 ``max_tokens=1024`` / ``temperature=0`` 冲突崩溃。
 
     环境变量：
         - ANTHROPIC_SUMMARY_MODEL  可选；默认 ``claude-haiku-4-5-20251001``。
@@ -172,11 +181,12 @@ def build_summary_llm() -> ChatAnthropic:
     """
     override = os.getenv("ANTHROPIC_SUMMARY_MODEL")
     if override is not None and override.strip() == "":
-        # 显式清空 → 回退到主模型（方便 debug）
-        return build_llm()
+        # 显式清空 → 回退到主模型（方便 debug），仍关闭思考模式
+        return build_llm(enable_thinking=False)
 
     return build_llm(
         model=override or DEFAULT_SUMMARY_MODEL,
         max_tokens=_env_int("ANTHROPIC_SUMMARY_MAX_TOKENS", DEFAULT_SUMMARY_MAX_TOKENS),
         temperature=0.0,
+        enable_thinking=False,
     )

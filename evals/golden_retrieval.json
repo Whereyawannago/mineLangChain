@@ -36,7 +36,7 @@
       "relevant": ["RAG向量索引算法和向量数据库.md"]
     },
     {
-      "query": "langchain 的 create_agent 有哪些参数？mineLangChain 项目是怎么调它的？",
+      "query": "langchain 的 create_agent 有哪些参数？myLangChain 项目是怎么调它的？",
       "relevant": ["langChain.md"]
     },
     {

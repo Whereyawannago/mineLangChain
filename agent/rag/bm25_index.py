@@ -73,7 +73,7 @@ _ALLOWED_UNPICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset({
 })
 
 #: 未配置 AGENT_BM25_SIGNING_KEY 时用的公开派生 key —— 只保证完整性，不保证真实性。
-_LOCAL_DEV_SIGNING_KEY = b"mineLangChain/bm25-index/unauthenticated-local-key"
+_LOCAL_DEV_SIGNING_KEY = b"myLangChain/bm25-index/unauthenticated-local-key"
 
 # 只警告一次，避免每次加载都刷屏
 _warned_unauthenticated = False
@@ -282,10 +282,13 @@ def load_or_build_bm25_retriever(
 
     if cached is not None and cached[1] == current_hash:
         retriever, _ = cached
+        # 缓存里记录的是建索引时的 k，这里按本次调用要求刷新（如 evals.retrieval --top 20）
+        retriever.k = k
         logger.info(
-            "[bm25_index] loaded chunks=%d hash=%s",
+            "[bm25_index] loaded chunks=%d hash=%s k=%d",
             _count_chunks(vectorstore),
             current_hash[:12],
+            k,
         )
         return retriever
 

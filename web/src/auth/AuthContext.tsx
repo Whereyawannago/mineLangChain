@@ -17,8 +17,9 @@ export type AuthStatus = 'loading' | 'anonymous' | 'authenticated'
 interface AuthValue {
   status: AuthStatus
   userId: string | null
-  role: 'user' | 'admin' | null
+  role: string | null
   login: (username: string, password: string) => Promise<string | null> // 成功返回 null，失败返回错误文案
+  loginAdmin: (username: string, password: string) => Promise<string | null> // 仅放行 admin 角色
   logout: () => void
 }
 
@@ -29,7 +30,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     getStoredToken() ? 'loading' : 'anonymous',
   )
   const [userId, setUserId] = useState<string | null>(null)
-  const [role, setRole] = useState<'user' | 'admin' | null>(null)
+  const [role, setRole] = useState<string | null>(null)
 
   const clearSession = useCallback(() => {
     setStoredToken(null)
@@ -87,6 +88,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return null
   }, [])
 
+  const loginAdmin = useCallback(
+    async (username: string, password: string): Promise<string | null> => {
+      let resp: Response
+      try {
+        resp = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        })
+      } catch (e) {
+        return `无法连接服务：${(e as Error).message}`
+      }
+      if (!resp.ok) return errorDetail(resp, `登录失败（HTTP ${resp.status}）`)
+      const data = await resp.json()
+      if (data.role !== 'admin') {
+        return `该账号（${data.user_id}）的生效角色为 ${data.role}，非管理员无法进入管理平台`
+      }
+      setStoredToken(data.token)
+      setUserId(data.user_id)
+      setRole(data.role)
+      setStatus('authenticated')
+      return null
+    },
+    [],
+  )
+
   const logout = useCallback(() => {
     // 先广播再清：此刻还活着的 SSE reader 收到 401 也不该再触发跳转循环
     notifyUnauthorized()
@@ -94,8 +121,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [clearSession])
 
   const value = useMemo(
-    () => ({ status, userId, role, login, logout }),
-    [status, userId, role, login, logout],
+    () => ({ status, userId, role, login, loginAdmin, logout }),
+    [status, userId, role, login, loginAdmin, logout],
   )
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

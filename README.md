@@ -1,4 +1,4 @@
-# mineLangChain
+# myLangChain
 
 LangChain 学习示例项目。基于 LangChain 1.x，通过 Anthropic 兼容端点调用 Claude 系列模型，并接入 **RAG（混合检索增强生成）** 与 **结构化输出**。
 
@@ -178,7 +178,7 @@ rag, fabricated = verify_rag_sources(result)
 ## 六、项目结构
 
 ```
-mineLangChain/
+myLangChain/
 ├── agent/                       ← Agent 包（构造 + 配置）
 │   ├── __init__.py              # 暴露 build_agent / build_structured_agent；顶部重定向 HF_HOME
 │   ├── bootstrap.py             # 显式引导：load_env / configure_hf_cache / configure_logging
@@ -413,7 +413,7 @@ AGENT_USER_ALLOWED_DIRS_RELATIVE=BackEndNote   # user 角色可见的子目录�
 # AGENT_USER_ALLOWED_DIRS=                     # 或直接给绝对路径（逗号分隔，优先级最高）
 AGENT_DEFAULT_ROLE=user                        # 未显式传 role 时的兜底
 AGENT_VECTORSTORE_DIR=data/chroma_db           # Chroma 目录（import 期常量，改了要重启）
-AGENT_VECTORSTORE_COLLECTION=mineLangChain     # collection 名（同上）
+AGENT_VECTORSTORE_COLLECTION=myLangChain     # collection 名（同上）
 AGENT_BM25_SIGNING_KEY=...                     # BM25 索引 HMAC 签名密钥（不设只保完整性）
 
 # —— 可选：日志 / 记忆后端 ——
@@ -447,8 +447,8 @@ AGENT_MEMORY_BACKEND=sqlite                    # 改 memory 退回内存态（�
 ## 十一、快速开始（一气呵成版）
 
 ```bash
-git clone <你的仓库地址> mineLangChain
-cd mineLangChain
+git clone <你的仓库地址> myLangChain
+cd myLangChain
 uv sync
 # 编辑 .env，写入 ANTHROPIC_API_KEY
 

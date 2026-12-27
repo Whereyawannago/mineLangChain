@@ -241,6 +241,6 @@ def enable_tracing_if_configured() -> bool:
         return True
     if os.getenv("LANGSMITH_API_KEY"):
         os.environ["LANGCHAIN_TRACING_V2"] = "true"
-        os.environ.setdefault("LANGCHAIN_PROJECT", "mineLangChain-evals")
+        os.environ.setdefault("LANGCHAIN_PROJECT", "myLangChain-evals")
         return True
     return False

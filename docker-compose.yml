@@ -1,5 +1,5 @@
 # =============================================================================
-# mineLangChain 生产编排 —— 对应 docs/上线部署计划.md 阶段 1/2/3
+# myLangChain 生产编排 —— 对应 docs/上线部署计划.md 阶段 1/2/3
 #
 # 服务器目录假设（按实际部署，语料已在 /root/obsidianDoc）：
 #   /srv/langchain-agent/        ← git clone 到这里（本文件所在目录）
@@ -17,7 +17,7 @@
 services:
   app:
     build: .
-    image: mine-langchain-agent:latest
+    image: my-langchain-agent:latest
     container_name: langchain-agent
     restart: unless-stopped
 
@@ -45,8 +45,8 @@ services:
       # JWT_SECRET / SEED_USERS / ADMIN_USER_IDS 在 .env 里给值；
       # 旧的裸 token 模式仍可把这里改回 "token" 继续使用。
       AGENT_SERVICE_AUTH_MODE: "jwt"
-      # 前端页面与 API 同源（都从这台服务器 IP 打开），收敛掉缺省的 *
-      AGENT_SERVICE_CORS_ORIGINS: "http://43.163.231.79:8000"
+      # 前端页面与 API 同源，从环境变量注入部署域名/IP（不再把公网 IP 硬编码进仓库）
+      AGENT_SERVICE_CORS_ORIGINS: "${AGENT_SERVICE_CORS_ORIGINS:-http://localhost:8000}"
       # admin = RAG 全库可见；账号表里的 role 需叠加此白名单才生效（两道门）
       # AGENT_SERVICE_ADMIN_USER_IDS / AGENT_SERVICE_SEED_USERS 在 .env 里给值
 
@@ -89,6 +89,8 @@ services:
 #   ANTHROPIC_BASE_URL=...
 #   ANTHROPIC_MODEL=...
 #   ANTHROPIC_SUMMARY_MODEL=...
+#   # CORS 允许的源（按服务器域名或 IP 配置，逗号分隔）
+#   AGENT_SERVICE_CORS_ORIGINS=http://<YOUR_SERVER_IP>:8000
 #   # jwt 签名密钥（≥32 字符随机串；换密钥 = 全员重新登录，旧 token 全部作废）
 #   AGENT_SERVICE_JWT_SECRET=***
 #   # 初始账号（仅账号表为空时写入；格式 user:pass[:role]，分号分隔）

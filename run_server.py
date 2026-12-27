@@ -35,7 +35,7 @@ def _force_utf8_stdio() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="mineLangChain HTTP/SSE 服务")
+    parser = argparse.ArgumentParser(description="myLangChain HTTP/SSE 服务")
     parser.add_argument("--host", default=None, help="监听地址（默认读 AGENT_SERVICE_HOST）")
     parser.add_argument("--port", type=int, default=None, help="监听端口（默认读 AGENT_SERVICE_PORT）")
     parser.add_argument("--concurrency", type=int, default=None,

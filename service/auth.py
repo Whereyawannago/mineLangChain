@@ -33,6 +33,7 @@ from __future__ import annotations
 import hmac
 import logging
 import time
+from typing import TYPE_CHECKING
 
 import jwt as pyjwt
 from fastapi import HTTPException, Request
@@ -40,6 +41,10 @@ from fastapi import HTTPException, Request
 from agent.context import ROLE_ADMIN, ROLE_USER, VALID_ROLES, Role, UserContext, new_thread_id
 
 from .config import AUTH_DEV, AUTH_JWT, AUTH_TOKEN, ServiceConfig
+from .users import resolve_role_acl
+
+if TYPE_CHECKING:
+    from .users import UserStoreBase
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +91,12 @@ def _bearer_value(request: Request) -> str:
     return auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
 
 
-def resolve_identity(request: Request, cfg: ServiceConfig) -> Identity:
+def resolve_identity(
+    request: Request,
+    cfg: ServiceConfig,
+    *,
+    user_store: "UserStoreBase | None" = None,
+) -> Identity:
     """从请求解析身份。鉴权失败抛 401；角色越权静默降级并记 WARNING。"""
     headers = request.headers
 
@@ -115,7 +125,8 @@ def resolve_identity(request: Request, cfg: ServiceConfig) -> Identity:
         user_id = (headers.get("X-User-Id") or cfg.default_user_id).strip() or cfg.default_user_id
         role = (headers.get("X-Role") or "").strip().lower()
 
-    if role not in VALID_ROLES:
+    valid_roles = user_store.role_names() if user_store is not None else frozenset(VALID_ROLES)
+    if role not in valid_roles:
         if role:
             logger.warning("[auth] 非法角色 %r 回落为 %r", role, ROLE_USER)
         role = ROLE_USER
@@ -126,32 +137,54 @@ def resolve_identity(request: Request, cfg: ServiceConfig) -> Identity:
     return Identity(user_id=user_id, role=role)
 
 
-def build_context(request: Request, cfg: ServiceConfig, *, session_id: str | None) -> UserContext:
+def build_context(
+    request: Request,
+    cfg: ServiceConfig,
+    *,
+    session_id: str | None,
+    user_store: "UserStoreBase | None" = None,
+) -> UserContext:
     """新会话 / 续会话：thread_id = ``<user_id>:<session>``，同一 user+session 稳定复用。
 
     客户端只给 session_id（自己那侧的会话标识），**不给 thread_id** —— thread_id 由服务端
     用鉴权后的 user_id 拼出来，这样它在结构上就不可能指向别人的会话。
     jwt 模式下 user_id 出自 token claims，这个派生因此链到了登录体系上。
     """
-    identity = resolve_identity(request, cfg)
+    identity = resolve_identity(request, cfg, user_store=user_store)
+    all_docs, allowed_paths = resolve_role_acl(user_store, identity.role)
     return UserContext(
         user_id=identity.user_id,
         thread_id=new_thread_id(identity.user_id, session_id),
         role=identity.role,
+        role_all_docs=all_docs,
+        role_allowed_paths=allowed_paths,
     )
 
 
-def context_for_thread(request: Request, cfg: ServiceConfig, *, thread_id: str) -> UserContext:
+def context_for_thread(
+    request: Request,
+    cfg: ServiceConfig,
+    *,
+    thread_id: str,
+    user_store: "UserStoreBase | None" = None,
+) -> UserContext:
     """操作已有 thread 前校验归属：前缀必须是 ``<当前 user_id>:``，否则 403。
 
     不校验的话，除了能读别人的对话，还会造出「user_id 与 thread_id 不匹配」的
     UserContext：短期记忆读的是别人的 thread，长期记忆却写进自己的命名空间，
     ACL 又按自己的 role 过滤 —— 三个维度错位，静默污染两个租户的数据。
     """
-    identity = resolve_identity(request, cfg)
+    identity = resolve_identity(request, cfg, user_store=user_store)
     if not thread_id.startswith(f"{identity.user_id}:") or thread_id == f"{identity.user_id}:":
         logger.warning(
             "[auth] 拒绝跨用户访问 thread=%r（当前身份 user=%s）", thread_id, identity.user_id
         )
         raise HTTPException(status_code=403, detail="thread_id 与当前身份不匹配，拒绝访问该会话")
-    return UserContext(user_id=identity.user_id, thread_id=thread_id, role=identity.role)
+    all_docs, allowed_paths = resolve_role_acl(user_store, identity.role)
+    return UserContext(
+        user_id=identity.user_id,
+        thread_id=thread_id,
+        role=identity.role,
+        role_all_docs=all_docs,
+        role_allowed_paths=allowed_paths,
+    )

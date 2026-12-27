@@ -13,6 +13,7 @@
   AGENT_SERVICE_JWT_SECRET                       jwt 模式 HS256 签名密钥（必填）
   AGENT_SERVICE_JWT_EXPIRE_SECONDS               jwt 有效期秒（默认 43200 = 12h）
   AGENT_SERVICE_USERS_DB                         sqlite 账号库路径（缺省 data/users/users.sqlite；配了 DSN 则忽略）
+  AGENT_SERVICE_LOGS_DB                          sqlite 会话日志库路径（缺省 data/logs/session_logs.sqlite）
   AGENT_SERVICE_MYSQL_DSN                        MySQL 连接串（mysql://user:pass@host:port/db；为空则用 sqlite）
   AGENT_SERVICE_SEED_USERS                       初始账号 user:pass[:role];...（仅空表写入）
   AGENT_SERVICE_CORS_ORIGINS                     逗号分隔；缺省 *
@@ -66,6 +67,7 @@ class ServiceConfig:
     jwt_secret: str = ""
     jwt_expire_seconds: int = 43200
     users_db: str = ""
+    logs_db: str = ""
     mysql_dsn: str = ""
     seed_users: str = ""
     cors_origins: tuple[str, ...] = field(default_factory=lambda: ("*",))
@@ -92,6 +94,7 @@ class ServiceConfig:
             jwt_secret=(os.getenv("AGENT_SERVICE_JWT_SECRET") or "").strip(),
             jwt_expire_seconds=_int_env("AGENT_SERVICE_JWT_EXPIRE_SECONDS", 43200),
             users_db=(os.getenv("AGENT_SERVICE_USERS_DB") or "").strip(),
+            logs_db=(os.getenv("AGENT_SERVICE_LOGS_DB") or "").strip(),
             mysql_dsn=(os.getenv("AGENT_SERVICE_MYSQL_DSN") or "").strip(),
             seed_users=(os.getenv("AGENT_SERVICE_SEED_USERS") or "").strip(),
             cors_origins=origins,

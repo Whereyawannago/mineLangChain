@@ -51,6 +51,11 @@ export function getSessionId(): string {
   return sid
 }
 
+export function setSessionId(sid: string): string {
+  localStorage.setItem(SESSION_KEY, sid)
+  return sid
+}
+
 export function newSessionId(): string {
   localStorage.removeItem(SESSION_KEY)
   return getSessionId()

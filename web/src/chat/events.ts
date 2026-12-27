@@ -23,10 +23,16 @@ export interface ActionRequest {
   description?: string
 }
 
-/** POST /resume 的决策项；type=edit 必须带 args（service/schemas.py 的 Decision 同约定） */
+/** HITL type=edit 时修改后的工具调用（对齐 LangChain HumanInTheLoopMiddleware） */
+export interface EditedAction {
+  name: string
+  args: Record<string, unknown>
+}
+
+/** POST /resume 的决策项；type=edit 必须带 edited_action（service/schemas.py 的 Decision 同约定） */
 export interface Decision {
   type: 'approve' | 'edit' | 'reject'
-  args?: Record<string, unknown>
+  edited_action?: EditedAction
 }
 
 export interface RunStartedData {

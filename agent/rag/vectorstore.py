@@ -28,22 +28,35 @@ PERSIST_DIR = Path(
 ).expanduser()
 
 # collection 名：固定一个，确保 load_vectorstore() 能复用同一 collection
-COLLECTION_NAME = os.getenv("AGENT_VECTORSTORE_COLLECTION") or "mineLangChain"
+COLLECTION_NAME = os.getenv("AGENT_VECTORSTORE_COLLECTION") or "myLangChain"
+
+
+def persist_dir() -> Path:
+    """运行期解析向量库目录（允许 bootstrap().load_env() 在 import 之后设置 env）。"""
+    raw = (os.getenv("AGENT_VECTORSTORE_DIR") or "").strip()
+    return Path(raw).expanduser() if raw else PERSIST_DIR
+
+
+def collection_name() -> str:
+    """运行期解析 collection 名（允许 bootstrap().load_env() 在 import 之后设置 env）。"""
+    raw = (os.getenv("AGENT_VECTORSTORE_COLLECTION") or "").strip()
+    return raw or COLLECTION_NAME
 
 
 def load_vectorstore(embeddings: Embeddings) -> Chroma:
     """加载已存在的 Chroma 向量库。
 
-    用于 build_agent()。如果 PERSIST_DIR 不存在，会抛出异常——
+    用于 build_agent()。如果向量库目录不存在，会抛出异常——
     此时需要先跑 demos/ingest_obsidian_notes.py 灌库。
     """
-    if not PERSIST_DIR.exists():
+    target_dir = persist_dir()
+    if not target_dir.exists():
         raise FileNotFoundError(
-            f"向量库目录不存在: {PERSIST_DIR}\n"
+            f"向量库目录不存在: {target_dir}\n"
             "请先运行：uv run python demos/ingest_obsidian_notes.py"
         )
     return Chroma(
-        persist_directory=str(PERSIST_DIR),
+        persist_directory=str(target_dir),
         embedding_function=embeddings,
-        collection_name=COLLECTION_NAME,
+        collection_name=collection_name(),
     )

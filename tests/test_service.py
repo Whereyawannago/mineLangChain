@@ -584,27 +584,60 @@ def test_cross_user_thread_access_is_forbidden():
 
 
 def test_resume_sends_command_with_decisions():
-    """decisions 与 interrupt 的 action_requests **按位置配对**（同 main.py 的约定）。"""
+    """decisions 与 interrupt 的 action_requests **按位置配对**（同 main.py 的约定），
+    edit 决策必须走 LangChain 1.x HumanInTheLoopMiddleware 要求的 ``edited_action`` 形状。"""
     fake = FakeAgent()
     with client_for(fake) as (client, _):
         resp = client.post("/resume", json={
             "thread_id": "bob:s1",
-            "decisions": [{"type": "edit", "args": {"query": "safe"}}, {"type": "reject"}],
+            "decisions": [
+                {"type": "edit", "edited_action": {"name": "slow_lookup", "args": {"query": "safe"}}},
+                {"type": "reject"},
+            ],
         }, headers={"X-User-Id": "bob"})
     assert resp.status_code == 200
     payload = fake.calls[0]["payload"]
     assert isinstance(payload, Command)
     assert payload.resume == {"decisions": [
-        {"type": "edit", "args": {"query": "safe"}},
+        {"type": "edit", "edited_action": {"name": "slow_lookup", "args": {"query": "safe"}}},
         {"type": "reject"},
     ]}
+
+
+def test_resume_edit_decision_accepted_by_real_hitl_middleware():
+    """回归：把 /resume 实际发出的 edit 决策喂给真实 HumanInTheLoopMiddleware._process_decision，
+    防止单测只用 FakeAgent 导致与 LangChain 框架契约漂移（曾出现缺 edited_action 报 KeyError）。"""
+    from agent.middleware.human_in_the_loop import make_human_in_the_loop_middleware
+
+    fake = FakeAgent()
+    with client_for(fake) as (client, _):
+        resp = client.post("/resume", json={
+            "thread_id": "bob:s1",
+            "decisions": [
+                {"type": "edit", "edited_action": {"name": "slow_lookup", "args": {"query": "edited"}}},
+            ],
+        }, headers={"X-User-Id": "bob"})
+    assert resp.status_code == 200
+    emitted_decision = fake.calls[0]["payload"].resume["decisions"][0]
+
+    mw = make_human_in_the_loop_middleware()
+    tool_call = {"type": "tool_call", "name": "slow_lookup", "args": {"query": "orig"}, "id": "tc-1"}
+    revised, tool_msg = mw._process_decision(
+        emitted_decision, tool_call, mw.interrupt_on["slow_lookup"]
+    )
+    assert tool_msg is None
+    assert revised["name"] == "slow_lookup"
+    assert revised["args"] == {"query": "edited"}
+    assert revised["id"] == "tc-1"
 
 
 @pytest.mark.parametrize("decisions", [
     [],                            # min_length=1：空决策恢复不了任何中断
     [{"type": "banana"}],          # 非法决策类型（必须与中间件的 allowed_decisions 一致）
-    [{"type": "edit"}],            # edit 不带 args → 中间件拿到空入参会在 worker 里炸
-    [{"type": "edit", "args": {}}],
+    [{"type": "edit"}],            # edit 不带 edited_action → 422
+    [{"type": "edit", "args": {"query": "x"}}],  # 旧格式（缺 edited_action）→ 422
+    [{"type": "edit", "edited_action": {"name": "", "args": {"query": "x"}}}],
+    [{"type": "edit", "edited_action": {"name": "slow_lookup", "args": {}}}],
     [{"type": "approve"}, None],
     "approve",                     # 不是列表
 ])
@@ -843,3 +876,63 @@ def test_contextvar_is_reset_in_worker_thread_even_on_error():
     assert fake.seen_contexts[0].role == ROLE_ADMIN
     assert fake.seen_contexts[1].role == ROLE_USER
     runner.close()
+
+
+# ─────────────────────────── P1 回归：摘要流过滤 / /run 不截断 / 登录 / 惰性库 ───────────────────────────
+
+
+def test_run_does_not_truncate_long_answer_at_clip_chars():
+    """POST /run 应返回流式累加的完整回答，而不是被 final.answer 的 clip_chars 静默截断。"""
+    long_text = "A" * 120
+    fake = FakeAgent(tokens=("A" * 60, "A" * 60), tool=False)
+    with client_for(fake, clip_chars=30) as (client, _):
+        resp = client.post("/run", json={"message": "hi", "session_id": "s1"}, headers={"X-User-Id": "bob"})
+    assert resp.status_code == 200
+    assert resp.json()["answer"] == long_text
+
+
+def test_summarization_middleware_chunks_filtered_from_stream():
+    """SummarizationMiddleware.before_model 广播出的摘要模型 chunk 不得混进用户回答流。"""
+    class SummaryLeakAgent(FakeAgent):
+        def stream(self, payload, *, config=None, context=None, stream_mode=None):
+            yield ("messages", (
+                AIMessageChunk(content="内部摘要草稿"),
+                {"langgraph_node": "SummarizationMiddleware.before_model"},
+            ))
+            yield ("messages", (
+                AIMessageChunk(content="真正回答"),
+                {"langgraph_node": "model"},
+            ))
+
+    with client_for(SummaryLeakAgent(tool=False)) as (client, _):
+        events = post_stream(client, user="bob")
+    tokens = "".join(d["text"] for n, d in events if n == "token")
+    assert tokens == "真正回答"
+    assert "内部摘要草稿" not in payload_of(events, "final")["answer"]
+
+
+def test_login_rejects_when_jwt_secret_empty(tmp_path):
+    """dev/token 模式未配 jwt_secret 时，/api/login 不得用空密钥签发 JWT。"""
+    from service.users import SQLiteUserStore
+
+    store = SQLiteUserStore(tmp_path / "u.sqlite")
+    store.set_user("alice", "pw", "user")
+    app = create_app(make_cfg(auth_mode="dev", jwt_secret=""), agent=FakeAgent(), user_store=store)
+    with TestClient(app) as client:
+        resp = client.post("/api/login", json={"username": "alice", "password": "pw"})
+    assert resp.status_code == 503
+
+
+def test_lifespan_keeps_user_store_lazy_when_no_seed(monkeypatch):
+    """未配置 seed_users 时，lifespan 启动期不得触碰账号库。"""
+    called = False
+
+    def fail_build(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("无 seed 时不应在 lifespan 建库")
+
+    monkeypatch.setattr("service.app.build_user_store", fail_build)
+    with client_for(FakeAgent(), seed_users="") as (client, _):
+        assert client.get("/health").status_code == 200
+    assert called is False

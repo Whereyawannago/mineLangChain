@@ -15,7 +15,7 @@ from langchain_community.document_loaders import DirectoryLoader, TextLoader
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 
-from .vectorstore import COLLECTION_NAME, PERSIST_DIR
+from .vectorstore import collection_name, persist_dir
 from langchain_chroma import Chroma
 
 CHUNK_SIZE = 500
@@ -81,11 +81,13 @@ def ingest_documents(source_dir: str | Path, embeddings: Embeddings) -> Chroma:
     splits = split_documents(docs)
     print(f"  → 切分后块数：{len(splits)}")
 
-    print(f"  → 写入 Chroma：{PERSIST_DIR} (collection={COLLECTION_NAME})")
+    target_dir = persist_dir()
+    target_collection = collection_name()
+    print(f"  → 写入 Chroma：{target_dir} (collection={target_collection})")
     vectorstore = Chroma.from_documents(
         documents=splits,
         embedding=embeddings,
-        persist_directory=str(PERSIST_DIR),
-        collection_name=COLLECTION_NAME,
+        persist_directory=str(target_dir),
+        collection_name=target_collection,
     )
     return vectorstore

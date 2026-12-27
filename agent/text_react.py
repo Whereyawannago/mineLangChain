@@ -88,15 +88,16 @@ _CHAT_HISTORY_MAX_CHARS: int = 4000
 # 的运行时值都**不需要**转义。如果强行转义反而会让最终 prompt 里出现字面 ``{{`` ``}}``
 # 干扰模型。
 
-#: 解析 ``Action: name[args]`` 的正则：
-#:   - 必须以 ``Action: <name>[<args>]`` 开头
-#:   - name 必须是合法的 Python 标识符
-#:   - args 是被中括号包住的一段（可以跨行，但更倾向单行；这里用非贪婪 ``.*?``）
-#:   - 用 ``re.DOTALL`` 让 ``.*?`` 能跨行匹配 Action Input 那种多行 JSON
+#: 解析 ``Action: name[args]`` 的正则（匹配从最后一个 Action: 起的整段文本，支持多行 Finish/JSON）：
+#:   - name 必须是合法的 Python 标识符，且 ``[`` 与 name 同行（避免误吞 Yao 原版下一行的 Action Input）
+#:   - args 可以跨行（``re.DOTALL``），贪婪匹配到最后一个 ``]``
 _ACTION_LINE_RE = re.compile(
-    r"Action\s*:\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\[(?P<args>.*)\]\s*$",
+    r"\A\s*Action[ \t]*:[ \t]*(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\[(?P<args>.*)\]\s*\Z",
     re.DOTALL,
 )
+
+#: 定位每一处行首 ``Action:``，用于截取最后一次动作及其后续多行内容。
+_ACTION_START_RE = re.compile(r"(?m)^[ \t]*Action[ \t]*:")
 
 #: 解析 ``Thought: ...`` 的正则（找最后一段 Thought——模型可能写多段）。
 _THOUGHT_RE = re.compile(
@@ -175,20 +176,18 @@ def _parse_react_step(content: str) -> ReActStep:
         # L2：审计链不完整——模型没写 Thought 就直接给 Action，日志里看不到推理过程。
         logger.warning("[text_react] 模型未写 Thought，审计链不完整（raw=%r）", raw[:200])
 
-    # 找最后一行 ``Action: ...``（最后一次动作决定去向）
-    # 不用 findall 是因为我们只关心最后一次 Action
-    action_line: str | None = None
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("Action:"):
-            action_line = stripped  # 保留最后一次
-
-    if action_line is None:
+    # 找最后一个行首 ``Action:`` 及其后面的完整段落（支持多行 Finish[...] 与多行 JSON 入参）。
+    # 旧实现用 splitlines() 只取单行，导致换行输出的 Finish[...] 或多行 JSON 必然匹配失败。
+    action_matches = list(_ACTION_START_RE.finditer(raw))
+    if not action_matches:
         raise ReActStepParseError(
             f"LLM output missing 'Action:' line. Got:\n---\n{raw}\n---"
         )
 
-    m = _ACTION_LINE_RE.search(action_line)
+    action_tail = raw[action_matches[-1].start():]
+    action_first_line = action_tail.splitlines()[0].strip()
+
+    m = _ACTION_LINE_RE.search(action_tail)
     if m:
         name = m.group("name")
         raw_args = m.group("args").strip()
@@ -200,12 +199,12 @@ def _parse_react_step(content: str) -> ReActStep:
             r"Action\s*:\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\n"
             r"\s*Action\s+Input\s*:\s*(?P<args>.+?)"
             r"(?=\n\s*(?:Thought|Action|Observation)\s*:|$)",
-            raw, re.DOTALL,
+            action_tail, re.DOTALL,
         )
         if not m_legacy:
             raise ReActStepParseError(
                 f"Action line does not match 'name[args]' nor 'Action:/Action Input:' pattern: "
-                f"{action_line!r}\nFull output:\n{raw}"
+                f"{action_first_line!r}\nFull output:\n{raw}"
             )
         name = m_legacy.group("name")
         raw_args = m_legacy.group("args").strip()

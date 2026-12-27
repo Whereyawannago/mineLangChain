@@ -1,13 +1,8 @@
-// 一轮对话的驱动核心：POST /run/stream（或 /resume）→ 消费 SSE → 落到消息时间线。
-// 从 index.html 的 post/handleEvent/decide 移植，语义逐条对齐：
-//   * token 增量拼进本轮唯一的 assistant 气泡，rAF 节流重绘（后台标签页被节流时，
-//     final / finally 必须直刷一次兜底）；
-//   * 「停止」= AbortController.abort() 断读流 —— 后端 runner 靠断连检测停 worker
-//     （service/runner.py），前端只负责 UI 复位与提示，不假装能替服务端收尾；
-//   * interrupt 事件 → 存 action_requests 交给 HITL 面板，决策走 POST /resume 带 thread_id。
+// 一轮对话的驱动核心：POST /run/stream（或 /resume）→ 消费 SSE → 落到消息时间线，
+// 同时支持从左侧历史会话列表切换并恢复指定 thread 的 checkpoint 消息。
 import { useCallback, useRef, useState } from 'react'
 
-import { apiFetch, getSessionId, newSessionId } from '../auth/api'
+import { apiFetch, errorDetail, getSessionId, newSessionId, setSessionId } from '../auth/api'
 import type { ActionRequest, Decision, FinalData, RunStartedData } from './events'
 import { readSse } from './sse'
 import type { ChatItem } from './types'
@@ -15,6 +10,7 @@ import type { ChatItem } from './types'
 export interface AgentChat {
   items: ChatItem[]
   busy: boolean
+  loadingThread: boolean
   threadId: string | null
   sessionId: string
   pendingActions: ActionRequest[] | null
@@ -22,21 +18,39 @@ export interface AgentChat {
   resume: (decisions: Decision[]) => void
   stop: () => void
   startNewSession: () => void
+  loadThread: (targetThreadId: string, currentUserId: string | null) => Promise<void>
 }
 
-export function useAgentChat(): AgentChat {
+interface SerializedThreadMessage {
+  role: string
+  name?: string | null
+  text?: string
+  tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>
+  sources?: string[]
+}
+
+interface ThreadStatePayload {
+  thread_id: string
+  messages: SerializedThreadMessage[]
+  pending_interrupts?: Array<{ value?: { action_requests?: ActionRequest[] } }>
+}
+
+export function useAgentChat(options?: { onTurnFinished?: () => void }): AgentChat {
   const [items, setItems] = useState<ChatItem[]>([])
   const [busy, setBusy] = useState(false)
+  const [loadingThread, setLoadingThread] = useState(false)
   const [threadId, setThreadId] = useState<string | null>(null)
-  const [sessionId, setSessionId] = useState<string>(getSessionId)
+  const [sessionId, setSessionIdState] = useState<string>(getSessionId)
   const [pendingActions, setPendingActions] = useState<ActionRequest[] | null>(null)
 
   const idRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
-  // 当前 assistant 气泡：{id, text, reasoning} 用 ref 累加，setState 只做节流快照 ——
-  // 每个 token 触发一次 React 渲染会在长回答上拖住主线程（等价原型的 _raw + rAF）。
   const bubbleRef = useRef<{ id: number; text: string; reasoning: string } | null>(null)
   const rafRef = useRef<number | null>(null)
+  const streamedAnswerRef = useRef(false)
+  const streamedReasoningRef = useRef(false)
+  const onTurnFinishedRef = useRef(options?.onTurnFinished)
+  onTurnFinishedRef.current = options?.onTurnFinished
 
   const nextId = () => ++idRef.current
 
@@ -47,16 +61,45 @@ export function useAgentChat(): AgentChat {
   const flushBubble = useCallback(() => {
     const bubble = bubbleRef.current
     if (!bubble) return
-    const { text, reasoning } = bubble
+    const { id, text, reasoning } = bubble
     setItems((prev) =>
-      prev.map((it) =>
-        it.id === bubble.id && it.kind === 'assistant' ? { ...it, text, reasoning } : it,
-      ),
+      prev.map((it) => (it.id === id && it.kind === 'assistant' ? { ...it, text, reasoning } : it)),
     )
   }, [])
 
+  const ensureBubble = useCallback(() => {
+    if (bubbleRef.current) return bubbleRef.current
+    const id = nextId()
+    const created = { id, text: '', reasoning: '' }
+    bubbleRef.current = created
+    setItems((prev) => [...prev, { id, kind: 'assistant', text: '', reasoning: '', streaming: true }])
+    return created
+  }, [])
+
+  const sealBubble = useCallback(() => {
+    if (rafRef.current != null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    const bubble = bubbleRef.current
+    if (!bubble) return
+    bubbleRef.current = null
+    const { id, text, reasoning } = bubble
+    if (!text && !reasoning) {
+      setItems((prev) => prev.filter((it) => it.id !== id))
+    } else {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === id && it.kind === 'assistant'
+            ? { ...it, text, reasoning, streaming: false }
+            : it,
+        ),
+      )
+    }
+  }, [])
+
   const scheduleFlush = useCallback(() => {
-    if (rafRef.current != null) return // 已排队：合并这一帧内的所有 token
+    if (rafRef.current != null) return
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null
       flushBubble()
@@ -72,55 +115,67 @@ export function useAgentChat(): AgentChat {
           break
         }
         case 'token': {
-          if (bubbleRef.current) {
-            bubbleRef.current.text += String((data as { text?: string }).text ?? '')
-            scheduleFlush()
-          }
+          const chunk = String((data as { text?: string }).text ?? '')
+          if (!chunk) break
+          streamedAnswerRef.current = true
+          ensureBubble().text += chunk
+          scheduleFlush()
           break
         }
         case 'reasoning_content': {
-          // 思考增量：拼进同一气泡的 reasoning 字段 —— 渲染层把它装进独立容器
-          // （背景色 + 小两号字体），与回答正文彻底分开。
-          if (bubbleRef.current) {
-            bubbleRef.current.reasoning += String((data as { text?: string }).text ?? '')
-            scheduleFlush()
-          }
+          const chunk = String((data as { text?: string }).text ?? '')
+          if (!chunk) break
+          streamedReasoningRef.current = true
+          ensureBubble().reasoning += chunk
+          scheduleFlush()
           break
         }
         case 'tool_call': {
+          sealBubble()
           pushItem({
             id: nextId(),
             kind: 'tool',
-            title: `⚙ 调用工具 ${String((data as { name?: string }).name ?? '?')} ${JSON.stringify(
+            toolKind: 'call',
+            title: `调用工具 ${String((data as { name?: string }).name ?? '?')} ${JSON.stringify(
               (data as { args?: unknown }).args ?? {},
             )}`,
           })
           break
         }
         case 'tool_progress': {
+          sealBubble()
           const p = (data as { data?: Record<string, unknown> }).data ?? {}
           const titled =
             typeof p.step === 'number' && typeof p.total === 'number'
-              ? `… ${String(p.event ?? 'progress')} ${p.step}/${p.total}`
-              : `… ${JSON.stringify(p)}`
-          pushItem({ id: nextId(), kind: 'tool', title: titled })
+              ? `${String(p.event ?? '进度')} ${p.step}/${p.total}`
+              : JSON.stringify(p)
+          pushItem({ id: nextId(), kind: 'tool', toolKind: 'progress', title: titled })
           break
         }
         case 'tool_result': {
+          sealBubble()
           const d = data as { name?: string; sources?: string[] }
           pushItem({
             id: nextId(),
             kind: 'tool',
-            title: `✓ ${d.name ?? 'tool'} 返回`,
+            toolKind: 'done',
+            title: `${d.name ?? 'tool'} 返回结果`,
             sources: d.sources && d.sources.length ? d.sources : undefined,
           })
           break
         }
         case 'state_update': {
-          pushItem({ id: nextId(), kind: 'tool', title: `◇ state ${JSON.stringify(data)}` })
+          sealBubble()
+          pushItem({
+            id: nextId(),
+            kind: 'tool',
+            toolKind: 'state',
+            title: `状态更新 ${JSON.stringify(data)}`,
+          })
           break
         }
         case 'interrupt': {
+          sealBubble()
           const reqs = (data as { action_requests?: ActionRequest[] }).action_requests ?? []
           setPendingActions(reqs)
           pushItem({
@@ -132,42 +187,42 @@ export function useAgentChat(): AgentChat {
         }
         case 'final': {
           const d = data as unknown as FinalData
-          // token 一帧没收过（整轮走工具）时用 final 的全量兑底；思考同理
-          // （正常路径下 reasoning_content 已逐段累加，final 的 reasoning 只是兜底）。
-          if (bubbleRef.current) {
-            if (!bubbleRef.current.text && d.answer) bubbleRef.current.text = d.answer
-            if (!bubbleRef.current.reasoning && d.reasoning) bubbleRef.current.reasoning = d.reasoning
+          if (!streamedAnswerRef.current && d.answer) {
+            ensureBubble().text = d.answer
           }
-          flushBubble()
+          if (!streamedReasoningRef.current && d.reasoning) {
+            ensureBubble().reasoning = d.reasoning
+          }
+          sealBubble()
           if (d.cancelled) {
-            pushItem({ id: nextId(), kind: 'system', text: '本次 run 已被取消（连接断开）' })
-          } else if (d.turn_count != null) {
-            const tools = d.tools_used && d.tools_used.length ? ` · 工具 ${d.tools_used.join(', ')}` : ''
-            pushItem({ id: nextId(), kind: 'system', text: `本轮结束 · 累计消息 ${d.turn_count} 条${tools}` })
+            pushItem({ id: nextId(), kind: 'system', text: '本次回复已停止' })
           }
           break
         }
         case 'error': {
+          sealBubble()
           const d = data as { detail?: string; error_type?: string }
-          pushItem({ id: nextId(), kind: 'error', text: `错误[${d.error_type ?? '?'}]：${d.detail ?? ''}` })
+          pushItem({
+            id: nextId(),
+            kind: 'error',
+            text: `错误 [${d.error_type ?? '?'}]：${d.detail ?? ''}`,
+          })
           break
         }
         default:
-          // done / 未知事件：忽略（词汇表外的事件不该炸 UI）
           break
       }
     },
-    [flushBubble, pushItem, scheduleFlush],
+    [ensureBubble, pushItem, scheduleFlush, sealBubble],
   )
 
   const run = useCallback(
     async (url: string, body: unknown) => {
       setBusy(true)
+      streamedAnswerRef.current = false
+      streamedReasoningRef.current = false
       const controller = new AbortController()
       abortRef.current = controller
-      const bubbleId = nextId()
-      bubbleRef.current = { id: bubbleId, text: '', reasoning: '' }
-      pushItem({ id: bubbleId, kind: 'assistant', text: '', streaming: true })
       try {
         const resp = await apiFetch(url, {
           method: 'POST',
@@ -175,39 +230,26 @@ export function useAgentChat(): AgentChat {
           signal: controller.signal,
         })
         if (!resp.ok) {
-          const text = await resp.text().catch(() => '')
-          pushItem({ id: nextId(), kind: 'error', text: `HTTP ${resp.status}：${text.slice(0, 300)}` })
+          const detail = await errorDetail(resp, `HTTP ${resp.status}`)
+          pushItem({ id: nextId(), kind: 'error', text: detail })
         } else {
           await readSse(resp, handleEvent)
         }
       } catch (err) {
+        sealBubble()
         if ((err as Error).name === 'AbortError') {
-          pushItem({ id: nextId(), kind: 'system', text: '已停止接收（服务端 worker 随断连收尾）' })
+          pushItem({ id: nextId(), kind: 'system', text: '已停止接收响应' })
         } else {
           pushItem({ id: nextId(), kind: 'error', text: `请求失败：${(err as Error).message}` })
         }
       } finally {
-        if (rafRef.current != null) {
-          cancelAnimationFrame(rafRef.current)
-          rafRef.current = null
-        }
-        const bubble = bubbleRef.current
-        if (bubble) {
-          // 后台标签页 rAF 不触发：收尾必须直刷一次，再把空气泡移除
-          // （只有思考没正文也算有内容 —— 思考框该留着，别把这一轮抹没）
-          flushBubble()
-          if (!bubble.text && !bubble.reasoning) setItems((prev) => prev.filter((it) => it.id !== bubble.id))
-          else
-            setItems((prev) =>
-              prev.map((it) => (it.id === bubble.id && it.kind === 'assistant' ? { ...it, streaming: false } : it)),
-            )
-        }
-        bubbleRef.current = null
+        sealBubble()
         abortRef.current = null
         setBusy(false)
+        onTurnFinishedRef.current?.()
       }
     },
-    [flushBubble, handleEvent, pushItem],
+    [handleEvent, pushItem, sealBubble],
   )
 
   const sendMessage = useCallback(
@@ -239,9 +281,91 @@ export function useAgentChat(): AgentChat {
     setItems([])
     setThreadId(null)
     setPendingActions(null)
-    setSessionId(newSessionId())
-    pushItem({ id: nextId(), kind: 'system', text: '已开启新会话（旧会话的短期记忆仍在服务端）' })
-  }, [busy, pushItem])
+    setSessionIdState(newSessionId())
+  }, [busy])
 
-  return { items, busy, threadId, sessionId, pendingActions, sendMessage, resume, stop, startNewSession }
+  const loadThread = useCallback(
+    async (targetThreadId: string, currentUserId: string | null) => {
+      if (busy) return
+      setLoadingThread(true)
+      setPendingActions(null)
+      try {
+        const resp = await apiFetch(`/threads/${encodeURIComponent(targetThreadId)}?limit=100`)
+        if (!resp.ok) {
+          const detail = await errorDetail(resp, `加载历史会话失败（HTTP ${resp.status}）`)
+          setItems([{ id: nextId(), kind: 'error', text: detail }])
+          return
+        }
+        const data = (await resp.json()) as ThreadStatePayload
+        const restored: ChatItem[] = []
+        for (const m of data.messages ?? []) {
+          if (m.role === 'user') {
+            if (m.text) restored.push({ id: nextId(), kind: 'user', text: m.text })
+          } else if (m.role === 'assistant') {
+            if (m.tool_calls && m.tool_calls.length > 0) {
+              for (const tc of m.tool_calls) {
+                restored.push({
+                  id: nextId(),
+                  kind: 'tool',
+                  toolKind: 'call',
+                  title: `调用工具 ${tc.name ?? '?'} ${JSON.stringify(tc.args ?? {})}`,
+                })
+              }
+            }
+            if (m.text) {
+              restored.push({ id: nextId(), kind: 'assistant', text: m.text, streaming: false })
+            }
+          } else if (m.role === 'tool') {
+            restored.push({
+              id: nextId(),
+              kind: 'tool',
+              toolKind: 'done',
+              title: `${m.name ?? 'tool'} 返回结果`,
+              sources: m.sources && m.sources.length ? m.sources : undefined,
+            })
+          }
+        }
+
+        // 恢复未完成的 HITL 中断动作
+        const pendingReqs: ActionRequest[] = []
+        for (const intr of data.pending_interrupts ?? []) {
+          const reqs = intr?.value?.action_requests
+          if (Array.isArray(reqs)) pendingReqs.push(...reqs)
+        }
+
+        const prefix = currentUserId ? `${currentUserId}:` : ''
+        const nextSid =
+          prefix && targetThreadId.startsWith(prefix)
+            ? targetThreadId.slice(prefix.length)
+            : targetThreadId.includes(':')
+              ? targetThreadId.slice(targetThreadId.indexOf(':') + 1)
+              : targetThreadId
+
+        setSessionId(nextSid)
+        setSessionIdState(nextSid)
+        setThreadId(data.thread_id || targetThreadId)
+        setItems(restored)
+        setPendingActions(pendingReqs.length > 0 ? pendingReqs : null)
+      } catch (err) {
+        setItems([{ id: nextId(), kind: 'error', text: `加载会话失败：${(err as Error).message}` }])
+      } finally {
+        setLoadingThread(false)
+      }
+    },
+    [busy],
+  )
+
+  return {
+    items,
+    busy,
+    loadingThread,
+    threadId,
+    sessionId,
+    pendingActions,
+    sendMessage,
+    resume,
+    stop,
+    startNewSession,
+    loadThread,
+  }
 }

@@ -648,3 +648,34 @@ def test_llm_native_tool_calls_shortcircuit() -> None:
         )
     # tool_calls 被透传，ToolNode 会执行工具
     assert any(isinstance(m, ToolMessage) for m in result["messages"])
+
+
+def test_parse_multiline_finish_answer() -> None:
+    """回归（P0）：多行 Finish[...]（结论 + 要点列表）必须正确解析，不能只截单行导致报 parse error。"""
+    content = (
+        "Thought: 我已经整理好要点。\n"
+        "Action: Finish[一句话结论：LangGraph 用于编排有状态 Agent。\n"
+        "- 要点一：支持检查点持久化\n"
+        "- 要点二：支持 HITL 中断恢复]"
+    )
+    step = _parse_react_step(content)
+    assert step.is_finish is True
+    assert step.final_answer is not None
+    assert "要点一：支持检查点持久化" in step.final_answer
+    assert "要点二：支持 HITL 中断恢复" in step.final_answer
+
+
+def test_parse_multiline_json_action_args() -> None:
+    """回归（P0）：多行格式化的 JSON 工具入参也能正确解析。"""
+    content = (
+        "Thought: 查一下文档\n"
+        "Action: search_docs[\n"
+        '  {\n'
+        '    "query": "SummarizationMiddleware"\n'
+        '  }\n'
+        "]"
+    )
+    step = _parse_react_step(content)
+    assert step.is_finish is False
+    assert step.action_name == "search_docs"
+    assert step.action_input == {"query": "SummarizationMiddleware"}

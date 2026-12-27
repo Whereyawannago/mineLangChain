@@ -30,7 +30,7 @@ sys.stderr.reconfigure(encoding="utf-8")
 
 from langgraph.types import Command
 
-from agent import UserContext, bootstrap, build_agent, build_text_react_agent, new_thread_id
+from agent import MAX_CONTEXT_TOKENS, UserContext, bootstrap, build_agent, build_text_react_agent, new_thread_id
 from agent.context import (
     DEFAULT_USER_ID,
     ROLE_ADMIN,
@@ -120,7 +120,15 @@ def _prompt_for_hitl(action_requests: list[dict]) -> dict | None:
                 ).strip()
                 try:
                     edited_args = json.loads(edited_args_str)
-                    decisions.append({"type": "edit", "args": edited_args})
+                    if not isinstance(edited_args, dict):
+                        print("    ✗ 参数必须是 JSON object（如 {\"query\": \"...\"}），请重新选择决策")
+                        continue
+                    # LangChain 1.x HumanInTheLoopMiddleware 要求 edit 决策携带
+                    # edited_action={"name": ..., "args": ...}，直接传 args 会抛 KeyError。
+                    decisions.append({
+                        "type": "edit",
+                        "edited_action": {"name": tool_name, "args": edited_args},
+                    })
                     print("    ✓ 已编辑并批准")
                     break
                 except json.JSONDecodeError:
@@ -156,7 +164,10 @@ def _drain_stream(
 
         # ───── messages: LLM 逐 token ─────
         if mode == "messages":
-            chunk, _meta = event
+            chunk, meta = event
+            # 过滤 SummarizationMiddleware 内部的摘要模型输出，避免压缩草稿混进终端回答
+            if isinstance(meta, dict) and str(meta.get("langgraph_node") or "").startswith("SummarizationMiddleware"):
+                continue
             text = _extract_text(chunk.content)
             if text:
                 if not in_token_run:
@@ -338,9 +349,9 @@ def _repl(agent, config: dict, context: UserContext, *, show_updates: bool,
     else:
         print("=== 短期/长期记忆 + RAG + 内置中间件三件套 + 五种 stream_mode ===")
         print("  中间件已启用:")
-        print("    1) ModelCallLimitMiddleware  — thread_limit=15, run_limit=20")
+        print("    1) ModelCallLimitMiddleware  — run_limit=10, thread_limit=100")
         print("    2) HumanInTheLoopMiddleware  — slow_lookup 调用前询问")
-        print("    3) SummarizationMiddleware   — 超 2000 token 自动摘要老消息")
+        print(f"    3) SummarizationMiddleware   — 超 {MAX_CONTEXT_TOKENS} token 自动摘要老消息")
     scope = "全集（admin）" if context.role == ROLE_ADMIN else "user 白名单目录"
     print(f"  RAG 可见范围：{scope}")
     print("  数据流（stream_mode）:")

@@ -110,17 +110,24 @@ def save_user_preference(key: str, value: str, runtime: ToolRuntime) -> str:
         return "偏好键或值为空，未保存。"
 
     ns = pref_namespace(user_id)
-    # 配额：只对新键计数；覆盖已有键不受限（合并语义）。
+    now = _now_ts()
+    # 配额：只对未过期的新键计数；顺手清理已过期条目，避免僵尸条目占满配额。
     # search 默认 limit=10，必须显式放大，否则满额计数会错。
     existing = list(runtime.store.search(ns, limit=_max_pref_keys() + 1))
-    is_new_key = all(it.key != key for it in existing)
-    if is_new_key and len(existing) >= _max_pref_keys():
+    active = []
+    for it in existing:
+        if _value_expired(it.value, now):
+            runtime.store.delete(ns, it.key)
+        else:
+            active.append(it)
+    is_new_key = all(it.key != key for it in active)
+    if is_new_key and len(active) >= _max_pref_keys():
         return (
             f"已达到每用户偏好上限（{_max_pref_keys()} 条）。"
             "请先调用 list_user_preferences 查看，合并重复项或调用 delete_user_preference 删除旧偏好。"
         )
 
-    runtime.store.put(ns, key, {"value": value, "updated_at": int(_now_ts())})
+    runtime.store.put(ns, key, {"value": value, "updated_at": int(now)})
     return f"已保存偏好：{key}={value}"
 
 
@@ -148,15 +155,23 @@ def get_user_preference(key: str, runtime: ToolRuntime) -> str:
 
 @tool
 def list_user_preferences(runtime: ToolRuntime) -> str:
-    """列出当前用户已保存的所有偏好。
+    """列出当前用户已保存的所有未过期偏好。
 
-    用于保存前查重、合并、删除。没有偏好时返回提示。
+    用于保存前查重、合并、删除。顺手自愈清理已过期条目；没有偏好时返回提示。
     """
     user_id = user_id_from_runtime(runtime)
-    items = list(runtime.store.search(pref_namespace(user_id), limit=200))
-    if not items:
+    ns = pref_namespace(user_id)
+    now = _now_ts()
+    items = list(runtime.store.search(ns, limit=200))
+    active = []
+    for it in items:
+        if _value_expired(it.value, now):
+            runtime.store.delete(ns, it.key)
+        else:
+            active.append(it)
+    if not active:
         return "当前没有任何已保存的偏好"
-    return "\n".join(f"{it.key}={it.value.get('value', '')}" for it in items)
+    return "\n".join(f"{it.key}={it.value.get('value', '')}" for it in active)
 
 
 @tool
@@ -192,13 +207,17 @@ def purge_expired_preferences(store: BaseStore, *, now_ts: float | None = None) 
         page = list(store.search(("user_preferences",), limit=limit, offset=offset))
         if not page:
             break
+        deleted_in_page = 0
         for item in page:
             if _value_expired(item.value, now_ts):
                 store.delete(item.namespace, item.key)
                 deleted += 1
+                deleted_in_page += 1
         if len(page) < limit:
             break
-        offset += limit
+        # 边分页边删除会导致后续记录前移：offset 只应按本页「未被删的存活条数」推进，
+        # 否则每删 1 条就会跳过下一页的 1 条记录。
+        offset += len(page) - deleted_in_page
     return deleted
 
 

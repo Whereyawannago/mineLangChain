@@ -168,3 +168,19 @@ def test_load_or_build_skips_rebuild_when_hash_matches(tmp_path, monkeypatch):
     mtime_after_second = idx.stat().st_mtime
 
     assert mtime_after_first == mtime_after_second
+
+
+def test_load_or_build_updates_k_when_loaded_from_cache(tmp_path, monkeypatch):
+    """回归（P1）：缓存命中时，retriever.k 必须刷新为本次调用传入的 k。"""
+    idx = tmp_path / "bm25_index.pkl"
+    sha = tmp_path / "bm25_index.sha1"
+    monkeypatch.setattr(bm25_index, "BM25_INDEX_PATH", idx)
+    monkeypatch.setattr(bm25_index, "BM25_HASH_PATH", sha)
+
+    docs = [f"doc {i} python keyword" for i in range(6)]
+    vs = _mock_chroma(docs)
+    bm25_index.load_or_build_bm25_retriever(vs, k=2)
+
+    loaded = bm25_index.load_or_build_bm25_retriever(vs, k=5)
+    assert loaded.k == 5
+    assert len(loaded.invoke("python")) == 5

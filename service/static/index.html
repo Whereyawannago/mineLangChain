@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>mineLangChain · Agent 调试台</title>
+<title>myLangChain · Agent 调试台</title>
 <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: system-ui, "Microsoft YaHei", sans-serif; background: #f5f5f5;
@@ -90,7 +90,7 @@
 </head>
 <body>
 <div id="header">
-    <h1>mineLangChain Agent</h1>
+    <h1>myLangChain Agent</h1>
     <span class="badge" id="thread-badge">未开始</span>
     <span class="badge" id="state-badge">就绪检查中…</span>
     <button id="new-session">新会话</button>
@@ -477,7 +477,7 @@ async function decide(kind) {
             if (raw === null) return;
             let args;
             try { args = JSON.parse(raw); } catch { addMessage('error', 'JSON 解析失败'); return; }
-            decisions.push({ type: 'edit', args });
+            decisions.push({ type: 'edit', edited_action: { name: req.name, args } });
         } else {
             decisions.push({ type: kind });
         }

@@ -28,10 +28,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langgraph.types import Command
 
@@ -47,6 +48,9 @@ from .events import (
     serialize_message,
     sse_frame,
 )
+
+if TYPE_CHECKING:
+    from .monitor import SessionLogStore
 
 logger = logging.getLogger(__name__)
 
@@ -86,9 +90,16 @@ def public_error(exc: BaseException) -> dict[str, Any]:
 class AgentRunner:
     """持有 agent（可能仍在后台构建，见 ``bind``）+ 并发闸门，按请求驱动 stream。"""
 
-    def __init__(self, agent: Any, cfg: ServiceConfig) -> None:
+    def __init__(
+        self,
+        agent: Any,
+        cfg: ServiceConfig,
+        *,
+        log_store: "SessionLogStore | None" = None,
+    ) -> None:
         self._agent = agent
         self._cfg = cfg
+        self._log_store = log_store
         # Semaphore 要绑运行中的事件循环、线程池要在关停时能回收，所以都在 lifespan 里建
         self._gate: asyncio.Semaphore | None = None
         self._executor: ThreadPoolExecutor | None = None
@@ -127,6 +138,24 @@ class AgentRunner:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
 
+    async def run_serialized(self, fn: Callable[[], Any]) -> Any:
+        """经并发闸门与 worker 线程池串行执行一个同步操作（如读取/删除 sqlite checkpoint）。
+
+        同步 SqliteSaver 全进程共用一条连接，GET/DELETE /threads/{id} 若绕过闸门直接在
+        FastAPI 线程池里读写，会与正在跑的 /run/stream 撞事务锁。
+        """
+        loop = asyncio.get_running_loop()
+        gate = self._gate
+        acquired = False
+        if gate is not None:
+            await asyncio.wait_for(gate.acquire(), timeout=self._cfg.queue_timeout)
+            acquired = True
+        try:
+            return await loop.run_in_executor(self._executor, fn)
+        finally:
+            if acquired and gate is not None:
+                gate.release()
+
     # ─────────────────────────── 对外两种形态 ───────────────────────────
 
     async def stream_turn(
@@ -136,11 +165,18 @@ class AgentRunner:
         payload: Any,
         request: Any = None,
         debug_stream: bool = False,
+        kind: str = "stream",
+        user_input: str = "",
     ) -> AsyncIterator[str]:
         """SSE 帧序列（供 StreamingResponse 消费）。"""
         seq = 0
         async for name, data in self.iter_events(
-            context=context, payload=payload, request=request, debug_stream=debug_stream
+            context=context,
+            payload=payload,
+            request=request,
+            debug_stream=debug_stream,
+            kind=kind,
+            user_input=user_input,
         ):
             if name == KEEPALIVE:
                 yield keepalive_frame()
@@ -149,7 +185,13 @@ class AgentRunner:
             yield sse_frame(name, data, seq=seq)
 
     async def run_once(
-        self, *, context: UserContext, payload: Any, request: Any = None
+        self,
+        *,
+        context: UserContext,
+        payload: Any,
+        request: Any = None,
+        kind: str = "run",
+        user_input: str = "",
     ) -> dict[str, Any]:
         """非流式：把同一套结构化事件聚合成 dict（给脚本 / evals / 不想解析 SSE 的调用方）。"""
         answer: list[str] = []
@@ -163,7 +205,11 @@ class AgentRunner:
         run_id: str | None = None
 
         async for name, data in self.iter_events(
-            context=context, payload=payload, request=request
+            context=context,
+            payload=payload,
+            request=request,
+            kind=kind,
+            user_input=user_input,
         ):
             if name == KEEPALIVE:
                 continue
@@ -186,11 +232,15 @@ class AgentRunner:
             elif name == "final":
                 final = dict(data)
 
+        full_answer = "".join(answer)
+        full_thinking = "".join(thinking)
         return {
             "thread_id": thread_id,
             "run_id": run_id,
-            "answer": final.get("answer") or "".join(answer),
-            "thinking": final.get("reasoning") or "".join(thinking),
+            # /run 是非流式 JSON 接口，调用方期待完整答案；优先取流式累加的未截断全文，
+            # 仅在整轮未产出 token 帧时回退到 final.answer（它按 clip_chars 截断过）。
+            "answer": full_answer or final.get("answer") or "",
+            "thinking": full_thinking or final.get("reasoning") or "",
             "turn_count": final.get("turn_count"),
             "tools_used": final.get("tools_used") or tools_used,
             "sources": sources,
@@ -209,13 +259,54 @@ class AgentRunner:
         payload: Any,
         request: Any = None,
         debug_stream: bool = False,
+        kind: str = "stream",
+        user_input: str = "",
     ) -> AsyncIterator[tuple[str, Any]]:
-        """产出 ``(事件名, dict)``。闸门、取消、异常兜底都集中在这一个地方。"""
+        """产出 ``(事件名, dict)``。闸门、取消、监控记录、异常兜底都集中在这一个地方。"""
         run_id = uuid.uuid4().hex
         thread_id = context.thread_id or ""
         config = {"configurable": {"thread_id": thread_id}}
         modes = list(_BASE_MODES) + (["values"] if debug_stream else [])
         flags = {"cancelled": False}
+        started_at = time.time()
+
+        # 本轮监控上下文（低开销内存累加，结束时统一落盘，不拖慢 token 流）
+        trace: dict[str, Any] = {
+            "started_at": started_at,
+            "first_token_ms": None,
+            "answer": "",
+            "reasoning": "",
+            "tools_used": [],
+            "sources": [],
+            "action_requests": [],
+            "next_nodes": [],
+            "turn_count": None,
+            "summarized": False,
+            "error_type": None,
+            "error_detail": None,
+            "events": [{"ts_ms": 0, "event": "run_started", "summary": f"开始执行（{kind}）"}],
+        }
+
+        def record_event(ev_name: str, summary: str, detail: dict[str, Any] | None = None) -> None:
+            item: dict[str, Any] = {
+                "ts_ms": max(0, int((time.time() - started_at) * 1000)),
+                "event": ev_name,
+                "summary": summary,
+            }
+            if detail is not None:
+                item["detail"] = detail
+            trace["events"].append(item)
+
+        if self._log_store is not None:
+            self._log_store.start_run(
+                run_id=run_id,
+                thread_id=thread_id,
+                user_id=context.user_id,
+                role=context.role,
+                kind=kind,
+                user_input=user_input,
+                started_at=started_at,
+            )
 
         yield "run_started", {
             "run_id": run_id,
@@ -228,6 +319,39 @@ class AgentRunner:
 
         gate = self._gate
         acquired = False
+        finished_logged = False
+
+        def finalize_log() -> None:
+            nonlocal finished_logged
+            if finished_logged or self._log_store is None:
+                return
+            finished_logged = True
+            if trace["error_type"] and not flags["cancelled"]:
+                status = "error"
+            elif flags["cancelled"]:
+                status = "cancelled"
+            elif trace["action_requests"]:
+                status = "interrupted"
+            else:
+                status = "completed"
+            self._log_store.finish_run(
+                run_id=run_id,
+                status=status,
+                started_at=started_at,
+                first_token_ms=trace["first_token_ms"],
+                answer_preview=trace["answer"],
+                reasoning_preview=trace["reasoning"],
+                tools_used=trace["tools_used"],
+                sources=trace["sources"],
+                action_requests=trace["action_requests"],
+                next_nodes=trace["next_nodes"],
+                turn_count=trace["turn_count"],
+                summarized=trace["summarized"],
+                error_type=trace["error_type"],
+                error_detail=trace["error_detail"],
+                events=trace["events"],
+            )
+
         if gate is not None:
             try:
                 await asyncio.wait_for(gate.acquire(), timeout=self._cfg.queue_timeout)
@@ -236,8 +360,13 @@ class AgentRunner:
                 logger.warning(
                     "[service] 排队超时 thread=%s（并发上限 %d）", thread_id, self._cfg.max_concurrency
                 )
+                detail_msg = f"服务繁忙：排队超过 {self._cfg.queue_timeout}s，请重试"
+                trace["error_type"] = "QueueTimeout"
+                trace["error_detail"] = detail_msg
+                record_event("error", f"排队超时（>{self._cfg.queue_timeout}s）")
+                finalize_log()
                 yield "error", {
-                    "detail": f"服务繁忙：排队超过 {self._cfg.queue_timeout}s，请重试",
+                    "detail": detail_msg,
                     "error_type": "QueueTimeout",
                 }
                 yield "done", {}
@@ -254,15 +383,24 @@ class AgentRunner:
                 request=request,
                 debug_stream=debug_stream,
                 flags=flags,
+                trace=trace,
+                record_event=record_event,
             ):
                 yield item
         except Exception as exc:  # noqa: BLE001
             logger.exception("[service] run 失败 thread=%s run=%s", thread_id, run_id)
-            yield "error", public_error(exc)
+            pub = public_error(exc)
+            trace["error_type"] = pub["error_type"]
+            trace["error_detail"] = pub["detail"]
+            record_event("error", f"执行异常：{pub['error_type']}")
+            yield "error", pub
         finally:
             # 走到这里时 _pump 的 finally 已确认 worker 停下了，才轮到放闸
             if acquired and gate is not None:
                 gate.release()
+            if flags["cancelled"]:
+                record_event("cancelled", "客户端断开连接，本轮已取消")
+            finalize_log()
 
         if flags["cancelled"]:
             yield "error", {
@@ -283,6 +421,8 @@ class AgentRunner:
         request: Any,
         debug_stream: bool,
         flags: dict[str, bool],
+        trace: dict[str, Any],
+        record_event: Callable[[str, str, dict[str, Any] | None], None],
     ) -> AsyncIterator[tuple[str, Any]]:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
@@ -354,12 +494,56 @@ class AgentRunner:
                     tools_used=tools_used,
                     sources=sources,
                     action_requests=action_requests,
+                    trace=trace,
+                    record_event=record_event,
                 ):
+                    if name in ("token", "reasoning_content") and trace["first_token_ms"] is None:
+                        ttft = max(0, int((time.time() - trace["started_at"]) * 1000))
+                        trace["first_token_ms"] = ttft
+                        record_event("first_token", f"首字输出（{ttft}ms）", None)
+                    elif name == "tool_call":
+                        record_event(
+                            "tool_call",
+                            f"调用工具 {data.get('name', '?')}",
+                            {"name": data.get("name"), "args": data.get("args")},
+                        )
+                    elif name == "tool_progress":
+                        p = data.get("data") if isinstance(data, dict) else data
+                        record_event("tool_progress", f"工具进度：{p}", None)
+                    elif name == "tool_result":
+                        srcs = data.get("sources") or []
+                        record_event(
+                            "tool_result",
+                            f"{data.get('name', 'tool')} 返回"
+                            + (f"（引用 {len(srcs)} 条）" if srcs else ""),
+                            {"name": data.get("name"), "count": data.get("count"), "sources": srcs},
+                        )
+                    elif name == "interrupt":
+                        reqs = data.get("action_requests") or []
+                        record_event(
+                            "interrupt",
+                            f"HITL 暂停等待审批（{len(reqs)} 条）",
+                            {"action_requests": reqs},
+                        )
                     yield name, data
 
             # 收尾事件必须写在 try 内：客户端断开时消费方会 aclose() 本生成器，
             # GeneratorExit 从上面的 yield 点抛出，若把 final 放在 finally 之后再 yield，
             # 就会触发 "async generator ignored GeneratorExit"。
+            state_info = self._state_summary(thread_id)
+            trace["answer"] = "".join(tokens)
+            trace["reasoning"] = "".join(reasoning)
+            trace["tools_used"] = list(tools_used)
+            trace["sources"] = list(sources)
+            trace["action_requests"] = list(action_requests)
+            trace["turn_count"] = state_info.get("turn_count")
+            trace["next_nodes"] = list(state_info.get("next") or [])
+            record_event(
+                "final",
+                f"本轮收尾（累计消息 {state_info.get('turn_count') or 0} 条）",
+                None,
+            )
+
             yield "final", {
                 "run_id": run_id,
                 "thread_id": thread_id,
@@ -370,7 +554,7 @@ class AgentRunner:
                 "interrupted": bool(action_requests),
                 "action_requests": action_requests,
                 "cancelled": flags["cancelled"],
-                **self._state_summary(thread_id),
+                **state_info,
             }
         finally:
             # 无论正常结束 / 客户端断开 / 异常，都必须确认 worker 已退出，否则它可能还挂在
@@ -395,6 +579,17 @@ class AgentRunner:
                     logger.info("[service] 断连取消，worker 已收到停止信号 run=%s", run_id)
                 except Exception:  # noqa: BLE001
                     logger.exception("[service] worker 线程异常退出 run=%s", run_id)
+            # 若因断连提前退出（未走到上面的 final），也把已收集到的部分结果同步给 trace
+            if not trace["answer"] and tokens:
+                trace["answer"] = "".join(tokens)
+            if not trace["reasoning"] and reasoning:
+                trace["reasoning"] = "".join(reasoning)
+            if not trace["tools_used"] and tools_used:
+                trace["tools_used"] = list(tools_used)
+            if not trace["sources"] and sources:
+                trace["sources"] = list(sources)
+            if not trace["action_requests"] and action_requests:
+                trace["action_requests"] = list(action_requests)
 
     def _translate(
         self,
@@ -408,6 +603,8 @@ class AgentRunner:
         tools_used: list[str],
         sources: list[str],
         action_requests: list[dict[str, Any]],
+        trace: dict[str, Any] | None = None,
+        record_event: Callable[[str, str, dict[str, Any] | None], None] | None = None,
     ) -> list[tuple[str, Any]]:
         """一条 LangGraph 事件 → 0..n 个对外事件。"""
         if mode == "messages":
@@ -415,6 +612,13 @@ class AgentRunner:
             # 只认 AIMessageChunk：曾见过用 hasattr(chunk, "response_metadata") 当判据，
             # 那是个代理条件，换个消息类型就可能把工具消息的正文当成助手回答推给前端。
             if getattr(chunk, "type", None) != "AIMessageChunk":
+                return []
+            # 已实测：SummarizationMiddleware 在 before_model 钩子里调用摘要模型，
+            # LangGraph 的 stream_mode="messages" 会把摘要模型的 chunk（node 名以
+            # SummarizationMiddleware 开头）广播出来，必须过滤，否则内部摘要草稿会混进回答。
+            if isinstance(meta, dict) and str(meta.get("langgraph_node") or "").startswith(
+                "SummarizationMiddleware"
+            ):
                 return []
             out: list[tuple[str, Any]] = []
             # 思考增量先于正文下发：前端按到达顺序渲染，思考框会先于回答气泡出现。
@@ -459,6 +663,13 @@ class AgentRunner:
                             "review_configs": value.get("review_configs"),
                         }))
                     continue
+
+                if str(node).startswith("SummarizationMiddleware"):
+                    # 记录摘要中间件真实触发（update 非空表示发生了压缩），供监控页可视化
+                    if update and trace is not None:
+                        trace["summarized"] = True
+                        if record_event is not None:
+                            record_event("summarization", "SummarizationMiddleware 压缩了历史消息", None)
 
                 if debug_stream:
                     out.append((

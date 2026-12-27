@@ -321,3 +321,36 @@ def test_acl_retriever_always_calls_base_with_the_query() -> None:
 
     base.invoke.assert_called_once_with("some query")
     assert [d.page_content for d in out] == ["be"]
+
+
+def test_acl_retriever_top_k_filters_before_truncating() -> None:
+    """回归（P1）：上游 over-fetch 后交由 ACLRetriever 先过滤再按 top_k 截断，
+    前 4 条都是非白名单文档时，普通用户仍应拿到排在后面的白名单文档，而不是空集。"""
+    docs = [
+        _doc(r"G:\ObsidianNote\LangChainNote\1.md", "lc-1"),
+        _doc(r"G:\ObsidianNote\LangChainNote\2.md", "lc-2"),
+        _doc(r"G:\ObsidianNote\LangChainNote\3.md", "lc-3"),
+        _doc(r"G:\ObsidianNote\LangChainNote\4.md", "lc-4"),
+        _doc(r"G:\ObsidianNote\BackEndNote\5.md", "be-1"),
+        _doc(r"G:\ObsidianNote\BackEndNote\6.md", "be-2"),
+        _doc(r"G:\ObsidianNote\BackEndNote\7.md", "be-3"),
+    ]
+    acl = ACLRetriever(_fake(docs), top_k=2)
+
+    token = set_current_context(UserContext(user_id="u4", role=ROLE_USER))
+    try:
+        out = acl.invoke("query")
+    finally:
+        reset_current_context(token)
+    assert [d.page_content for d in out] == ["be-1", "be-2"]
+
+
+def test_acl_norm_win_path_prevents_traversal() -> None:
+    """回归（P1）：跨平台 Windows 路径归一化辅助函数能折叠 .. 且大小写无关。"""
+    from agent.rag.acl import _norm_win_path
+
+    root = _norm_win_path(r"G:\ObsidianNote\BackEndNote")
+    ok = _norm_win_path("g:/ObsidianNote/BackEndNote/Spring/note.md")
+    escaped = _norm_win_path("G:/ObsidianNote/BackEndNote/../../LangChainNote/secret.md")
+    assert ok.is_relative_to(root) is True
+    assert escaped.is_relative_to(root) is False

@@ -28,10 +28,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping
+from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
@@ -39,26 +40,31 @@ logger = logging.getLogger(__name__)
 # 没有显式身份时的兜底用户（本地 CLI / demo）。生产必须由鉴权层给出真实 user_id。
 DEFAULT_USER_ID = "local-dev"
 
-# 角色枚举：用 Literal 而不是裸 str —— 拼错的 "admn" 在静态检查阶段就被拦住，
-# 而不是拖到运行时在 _resolve_role 里静默回落到 user（那是一类很难查的隐蔽 bug）。
-# 新增角色时：往 Literal 里加字面量 + 往 VALID_ROLES 加常量 + 在 allowed_paths_for_role 里给策略。
-Role = Literal["admin", "user"]
+# 内置角色常量 + 动态自定义角色支持：
+#   - 内置角色：admin（全库 + 管理平台，需叠加白名单）、user（默认白名单目录）；
+#   - 自定义角色：由管理平台在 roles 表注册，命名遵循 ROLE_NAME_RE（小写字母开头，含数字/_/-）。
+Role = str
 ROLE_ADMIN: Role = "admin"
 ROLE_USER: Role = "user"
 VALID_ROLES: tuple[Role, ...] = (ROLE_ADMIN, ROLE_USER)
+ROLE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def is_valid_role_name(role: str | None) -> bool:
+    """校验角色标识格式（1~32 字符，小写字母开头，仅含小写字母/数字/下划线/短横线）。"""
+    return bool(role and ROLE_NAME_RE.match(role))
 
 
 def _resolve_role(role: str | None) -> Role:
-    """规范化角色名（大小写 / 空白 / 非法值一律回落到 user）。
+    """规范化角色名（大小写 / 空白；格式非法一律回落到 user）。
 
-    入参故意宽到 ``str | None``：它面向的是外部输入（HTTP 头 / CLI 参数 / 历史数据），
-    出参收窄到 ``Role``，让下游拿到的一定是合法枚举值。
+    注意：角色是否「已注册」由鉴权层（service/auth.py）按 roles 表校验；
+    这里只做标识符格式归一化，避免把合法的自定义角色名强行抹成 user。
     """
     r = (role or os.getenv("AGENT_DEFAULT_ROLE") or ROLE_USER).strip().lower()
-    if r == ROLE_ADMIN:
-        return ROLE_ADMIN
-    if r != ROLE_USER:
-        logger.debug("[identity] 非法角色 %r 回落到 %r", role, ROLE_USER)
+    if is_valid_role_name(r):
+        return r
+    logger.debug("[identity] 非法角色 %r 回落到 %r", role, ROLE_USER)
     return ROLE_USER
 
 
@@ -122,9 +128,15 @@ class UserContext:
     # 允许把"本请求额外的 ACL 路径白名单"塞进来，比如某条租约临时放行某个目录；
     # 不写也可以，因为默认从 role 推导。
     extra_allowed_paths: tuple[str, ...] = field(default_factory=tuple)
+    # 动态角色策略（由服务层查 roles 表后填充）：
+    #   - role_all_docs=True 时放行全库 RAG 文档（不授予管理平台权限）；
+    #   - role_allowed_paths 非 None 时精确覆盖该角色的目录白名单（空 tuple = 拒绝全部）；
+    #   - 缺省 None 时回退到 allowed_paths_for_role(role)（CLI / 离线测试兼容）。
+    role_all_docs: bool = False
+    role_allowed_paths: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
-        # 规范化 role（user 输入非法值时回落 user）
+        # 规范化 role（格式非法时回落 user）
         object.__setattr__(self, "role", _resolve_role(self.role))
 
 
@@ -199,10 +211,24 @@ def allowed_paths_for_role(role: Role, extra: Iterable[str] = ()) -> tuple[Path,
     """角色 → 该角色默认允许访问的目录集合（绝对路径）。
 
     admin → 空 tuple（调用方视作"全集放行"）；
-    user  → user_allowed_dirs() + extra（额外白名单）。
+    user  → user_allowed_dirs() + extra（额外白名单）；
+    其他未附带 role_allowed_paths 的自定义角色 → 仅 extra（fail-closed，避免误放行）。
     """
     if role == ROLE_ADMIN:
         return ()
     extras = tuple(Path(p).expanduser().resolve() for p in extra)
-    return user_allowed_dirs() + extras
+    if role == ROLE_USER:
+        return user_allowed_dirs() + extras
+    return extras
+
+
+def allowed_paths_for_context(ctx: UserContext) -> tuple[Path, ...]:
+    """从完整 UserContext 解析本次请求允许访问的 RAG 目录集合。"""
+    if ctx.role == ROLE_ADMIN or ctx.role_all_docs:
+        return ()
+    extras = tuple(Path(p).expanduser().resolve() for p in ctx.extra_allowed_paths)
+    if ctx.role_allowed_paths is not None:
+        base = tuple(Path(p).expanduser().resolve() for p in ctx.role_allowed_paths)
+        return base + extras
+    return allowed_paths_for_role(ctx.role, ctx.extra_allowed_paths)
 

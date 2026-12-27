@@ -10,7 +10,7 @@
 
 用法：
     # 线上（推荐把地址与 token 放环境变量，别写进命令行历史）
-    $env:AGENT_LIVE_BASE_URL="http://43.163.231.79:8000"
+    $env:AGENT_LIVE_BASE_URL="http://<YOUR_SERVER_IP>:8000"
     $env:AGENT_SERVICE_TOKEN="****"
     uv run python -m evals.live_agent_check                    # 跑默认场景集
     uv run python -m evals.live_agent_check --only rag         # 只跑 RAG 类
@@ -41,6 +41,7 @@ if str(_PROJECT) not in sys.path:
     sys.path.insert(0, str(_PROJECT))
 
 from evals.lib import (  # noqa: E402  （evals.lib 顶层不 import agent，轻量）
+    bootstrap_runtime,
     ensure_results_dir,
     ensure_utf8,
     load_json,
@@ -331,6 +332,7 @@ def check_auth_enforced(base: str, user_id: str, timeout: float) -> dict | None:
 
 def run_turn_local_text(scenario: dict, run_tag: str, timeout: float) -> dict:
     """进程内跑 build_text_react_agent()，用同样判据打分。需要本机 key + 已灌库。"""
+    bootstrap_runtime()
     from agent.context import UserContext, reset_current_context, set_current_context
     from agent.text_react import build_text_react_agent
 
@@ -348,6 +350,7 @@ def run_turn_local_text(scenario: dict, run_tag: str, timeout: float) -> dict:
                 res = agent.invoke(
                     {"messages": [{"role": "user", "content": turn["text"]}]},
                     config={"configurable": {"thread_id": ctx.thread_id}},
+                    context=ctx,
                 )
             finally:
                 reset_current_context(tok)
@@ -357,9 +360,11 @@ def run_turn_local_text(scenario: dict, run_tag: str, timeout: float) -> dict:
                 if getattr(m, "type", "") == "ai" and not getattr(m, "tool_calls", None):
                     c = getattr(m, "content", "")
                     finals.append(c if isinstance(c, str) else str(c))
-                # search_docs 的 ToolMessage 常带 artifact（引用基线）
+                # search_docs 的 ToolMessage 带结构化 artifact（{"sources": [...]}），兼容旧 list 形态
                 art = getattr(m, "artifact", None)
-                if isinstance(art, list):
+                if isinstance(art, dict) and isinstance(art.get("sources"), list):
+                    sources += [str(x) for x in art["sources"]]
+                elif isinstance(art, list):
                     sources += [str(x) for x in art]
     except Exception as exc:  # noqa: BLE001 —— 本地模式把异常如实记成失败
         err = f"{type(exc).__name__}: {exc}"
@@ -421,6 +426,7 @@ def main() -> None:
     print("（首次线上调用可能要等 torch/embedding 冷启动，别急）")
 
     # 1) 就绪门
+    auth_rec: dict | None = None
     if args.react_mode == "http":
         ok, info = wait_for_health(args.base_url, args.token, args.health_wait)
         if not ok:
@@ -433,7 +439,6 @@ def main() -> None:
               f"auth={auth_mode} concurrency={info.get('max_concurrency')}")
 
         # 2) 鉴权负向：确认 token 模式真在拦（401）
-        auth_rec = None
         if not args.no_auth_check and auth_mode == "token":
             auth_rec = check_auth_enforced(args.base_url, args.user_id, min(args.timeout, 30))
             print(f"[auth] 无 token 访问 → {auth_rec['status']}（{auth_rec['checks'][0]['detail']}）")

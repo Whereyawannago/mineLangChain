@@ -112,7 +112,7 @@ def _run_scenario(scenario: dict, run_id: str) -> dict:
     })
     # 判据 2：不该调的工具没调
     forbidden = expect.get("not_calls_tool") or []
-    used_forbidden = sorted(forbidden & calls_now)
+    used_forbidden = sorted(set(forbidden) & calls_now)
     checks.append({
         "check": "不调用 " + ",".join(forbidden) if forbidden else "（无不许工具）",
         "ok": not used_forbidden, "detail": f"误调={used_forbidden}",

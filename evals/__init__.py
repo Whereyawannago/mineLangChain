@@ -1,4 +1,4 @@
-"""evals —— 针对 mineLangChain agent 的评测工具集。
+"""evals —— 针对 myLangChain agent 的评测工具集。
 
 每个子模块是独立 CLI（python -m evals.<name>），对应一类评测：
     retrieval   检索质量离线评测（零模型成本，可本机直接跑）

@@ -110,3 +110,24 @@ def test_custom_summary_prompt_overrides_default() -> None:
     with patch("agent.middleware.summarization.build_summary_llm", return_value=_FakeChatModel()):
         mw = make_summarization_middleware(summary_prompt=custom)
     assert mw.summary_prompt == custom
+
+
+def test_build_summary_llm_survives_anthropic_thinking_enabled(monkeypatch) -> None:
+    """回归（P0）：开启 ANTHROPIC_THINKING=1 时 build_summary_llm() 必须显式关思考，
+    不能因为 max_tokens=1024 / temperature=0 与思考约束冲突而崩溃。"""
+    from agent.llm import build_summary_llm
+
+    monkeypatch.setenv("ANTHROPIC_THINKING", "1")
+    monkeypatch.setenv("ANTHROPIC_THINKING_BUDGET", "2048")
+    llm = build_summary_llm()
+    assert llm.temperature == 0.0
+    assert not getattr(llm, "thinking", None)
+
+
+def test_model_call_limit_run_less_than_thread() -> None:
+    """回归（P1）：run_limit 必须小于 thread_limit，否则 run_limit 死代码且会话寿命极短。"""
+    from agent.middleware.model_call_limit import make_model_call_limit_middleware
+
+    mw = make_model_call_limit_middleware()
+    assert mw.run_limit is not None and mw.thread_limit is not None
+    assert mw.run_limit < mw.thread_limit

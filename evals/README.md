@@ -1,4 +1,4 @@
-# evals —— mineLangChain agent 评测
+# evals —— myLangChain agent 评测
 
 按「测试目标」拆成四个独立 CLI，覆盖「效果质量」和「运行性能」两个维度：
 

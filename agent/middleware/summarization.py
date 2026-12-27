@@ -21,15 +21,17 @@ trigger / keep 条件类型（ContextSize 或 TriggerClause）：
     https://docs.langchain.com/oss/python/langchain/middleware/built-in#summarization
 """
 
+import os
+
 from langchain.agents.middleware import SummarizationMiddleware
 
 from ..llm import build_llm, build_summary_llm
 
-# 超过这个 token 数就触发摘要
-MAX_CONTEXT_TOKENS = 2000
+# 超过这个 token 数就触发摘要（带 4 段 RAG 片段时单轮即可达 ~2000 token，6000 避免每轮误触发）
+MAX_CONTEXT_TOKENS = 6000
 
 # 摘要后保留最近多少 token 的原始消息不动
-SUMMARY_KEEP_TOKENS = 400
+SUMMARY_KEEP_TOKENS = 1200
 
 # 覆盖内置英文四段式模板（SESSION INTENT / SUMMARY / ARTIFACTS / NEXT STEPS）。
 # 内置模板会强制摘要模型输出带分节标题的摘要，这些标题随摘要被塞回对话上下文后，
@@ -71,9 +73,19 @@ def make_summarization_middleware(
 
     四个参数都可选，便于演示 / 测试时动态调整阈值。
     """
+    resolved_trigger = (
+        trigger_tokens
+        if trigger_tokens is not None
+        else int(os.getenv("AGENT_SUMMARY_TRIGGER_TOKENS", str(MAX_CONTEXT_TOKENS)))
+    )
+    resolved_keep = (
+        keep_tokens
+        if keep_tokens is not None
+        else int(os.getenv("AGENT_SUMMARY_KEEP_TOKENS", str(SUMMARY_KEEP_TOKENS)))
+    )
     return SummarizationMiddleware(
         model=model if model is not None else build_summary_llm(),
-        trigger=("tokens", trigger_tokens if trigger_tokens is not None else MAX_CONTEXT_TOKENS),
-        keep=("tokens", keep_tokens if keep_tokens is not None else SUMMARY_KEEP_TOKENS),
+        trigger=("tokens", resolved_trigger),
+        keep=("tokens", resolved_keep),
         summary_prompt=summary_prompt,
     )

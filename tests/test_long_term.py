@@ -182,3 +182,42 @@ def test_purge_noop_when_ttl_disabled(monkeypatch) -> None:
     store.put(pref_namespace("alice"), "old", {"value": "x", "updated_at": 0})
     assert purge_expired_preferences(store, now_ts=10**9) == 0
     assert store.get(pref_namespace("alice"), "old") is not None
+
+
+def test_list_and_quota_ignore_and_heal_expired_preferences(monkeypatch) -> None:
+    """回归（P1）：list_user_preferences 与 save_user_preference 配额不得计入已过期条目。"""
+    monkeypatch.setenv("AGENT_PREF_TTL_DAYS", "1")
+    monkeypatch.setenv("AGENT_PREF_MAX_KEYS", "2")
+    store = create_store()
+    rt = make_runtime(store)
+
+    t0 = 1_700_000_000.0
+    monkeypatch.setattr("agent.context.long_term._now_ts", lambda: t0)
+    save_user_preference.func("old1", "v1", runtime=rt)
+    save_user_preference.func("old2", "v2", runtime=rt)
+
+    # 快进 2 天：old1 / old2 均已过期
+    monkeypatch.setattr("agent.context.long_term._now_ts", lambda: t0 + 2 * 86400)
+    assert "没有任何" in list_user_preferences.func(runtime=rt)
+    # 过期条目已被清理，不应阻塞新键保存
+    out = save_user_preference.func("fresh", "ok", runtime=rt)
+    assert "已保存" in out
+    assert store.get(pref_namespace("alice"), "fresh") is not None
+
+
+def test_purge_expired_preferences_paginates_without_skipping(monkeypatch) -> None:
+    """回归（P1）：超过单页（200 条）的过期记录在一次 purge 里必须全量清理，不能因分页偏移跳过。"""
+    monkeypatch.setenv("AGENT_PREF_TTL_DAYS", "1")
+    store = create_store()
+    now = 1_700_000_000
+
+    for i in range(250):
+        store.put(pref_namespace("alice"), f"old_{i:03d}", {"value": "x", "updated_at": now - 200_000})
+    for i in range(5):
+        store.put(pref_namespace("alice"), f"fresh_{i}", {"value": "y", "updated_at": now})
+
+    deleted = purge_expired_preferences(store, now_ts=now)
+    assert deleted == 250
+    remaining = list(store.search(pref_namespace("alice"), limit=500))
+    assert len(remaining) == 5
+    assert all(it.key.startswith("fresh_") for it in remaining)

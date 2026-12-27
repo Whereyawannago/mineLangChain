@@ -3,6 +3,7 @@
 // 原型的「改参数」用 prompt()，这里换成内联 JSON 编辑器：逐条编辑，全部给完再提交。
 import { useState } from 'react'
 
+import { IconAlert } from '../components/Icons'
 import type { ActionRequest, Decision } from './events'
 
 interface Props {
@@ -39,7 +40,19 @@ export function HitlPanel({ requests, disabled, onDecide }: Props) {
       setParseError(`JSON 解析失败：${(e as Error).message}`)
       return
     }
-    const next: Decision[] = [...edited, { type: 'edit', args: args as Record<string, unknown> }]
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      setParseError('工具入参必须是 JSON 对象（如 {"query": "..."}）')
+      return
+    }
+    const toolName = requests[editingFrom]?.name
+    if (!toolName) {
+      setParseError('缺少待审批工具名，无法提交编辑')
+      return
+    }
+    const next: Decision[] = [
+      ...edited,
+      { type: 'edit', edited_action: { name: toolName, args: args as Record<string, unknown> } },
+    ]
     if (next.length >= requests.length) {
       setEditingFrom(-1)
       setEdited([])
@@ -58,7 +71,10 @@ export function HitlPanel({ requests, disabled, onDecide }: Props) {
 
   return (
     <div id="hitl">
-      <h3>⚠️ 工具调用需要确认（HITL）</h3>
+      <h3 className="hitl-title">
+        <IconAlert />
+        <span>工具调用需要确认（HITL）</span>
+      </h3>
       <pre>{JSON.stringify(requests, null, 2)}</pre>
       {editingFrom >= 0 ? (
         <div className="hitl-edit">

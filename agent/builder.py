@@ -37,6 +37,7 @@ from .middleware import (
 from .prompts import SYSTEM_PROMPT
 from .rag import (
     ACLRetriever,
+    DEFAULT_TOP_K,
     HybridRetriever,
     build_embeddings,
     load_or_build_bm25_retriever,
@@ -115,9 +116,14 @@ def _assemble_rag_tool():
     vectorstore = load_vectorstore(embeddings)
     vector_retriever = vectorstore.as_retriever(search_kwargs={"k": _RETRIEVER_K})
     bm25_retriever = load_or_build_bm25_retriever(vectorstore, k=_RETRIEVER_K)
-    base = HybridRetriever(retrievers=[vector_retriever, bm25_retriever])
-    # 包一层 ACL —— 每次 invoke 时按当前请求的 UserContext.role 过滤
-    retriever = ACLRetriever(base)
+    # 上游 over-fetch（保留全部候选交由 ACL 过滤后再截断到 DEFAULT_TOP_K），
+    # 避免「先截断 4 条再过滤」造成普通用户结果饥饿（前 4 条都是 admin 文档时返回 0 条）。
+    base = HybridRetriever(
+        retrievers=[vector_retriever, bm25_retriever],
+        top_k=_RETRIEVER_K * 2,
+    )
+    # 包一层 ACL —— 每次 invoke 时按当前请求的 UserContext.role 过滤，过滤后再截断到 top_k
+    retriever = ACLRetriever(base, top_k=DEFAULT_TOP_K)
     return make_search_docs_tool(retriever)
 
 

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # =============================================================================
-# mineLangChain 服务镜像 —— 对应 docs/上线部署计划.md 阶段 1
+# myLangChain 服务镜像 —— 对应 docs/上线部署计划.md 阶段 1
 #
 # 构建：  docker compose build
 # 灌库：  docker compose run --rm app uv run --frozen python demos/ingest_obsidian_notes.py
