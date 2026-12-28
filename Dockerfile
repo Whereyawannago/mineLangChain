@@ -47,16 +47,19 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
-# ── 代码层 ──
+# ── 构建期预下载 embedding 模型（BAAI/bge-small-zh-v1.5，~93MB）──
+# 故意放在 COPY . . 之前：改业务代码/前端时命中 Docker 层缓存，不重下模型。
+# 国内服务器直连 huggingface.co 不通时，构建时传 --build-arg HF_ENDPOINT=https://hf-mirror.com
+ARG EMBED_MODEL_NAME=BAAI/bge-small-zh-v1.5
+ARG HF_ENDPOINT=
+RUN if [ -n "$HF_ENDPOINT" ]; then export HF_ENDPOINT="$HF_ENDPOINT"; fi && \
+    .venv/bin/python -c "from langchain_huggingface import HuggingFaceEmbeddings; HuggingFaceEmbeddings(model_name='${EMBED_MODEL_NAME}', model_kwargs={'device': 'cpu', 'trust_remote_code': False}); print('[build] embedding model cached into image')"
+
+# ── 代码层（.huggingface 已在 .dockerignore 排除，不会覆盖上方缓存）──
 COPY . .
 # React 生产构建：service/app.py 检测到 web/dist/index.html 就接管根路径（含 SPA 回退），
 # 旧调试台仍保留在 /static/index.html。
 COPY --from=web-build /web/dist /app/web/dist
-
-# ── 构建期预下载 embedding 模型（BAAI/bge-small-zh-v1.5，~93MB）──
-# 服务器（尤其国内机器）直连 huggingface.co 不通时，取消下一行注释：
-# ENV HF_ENDPOINT=https://hf-mirror.com
-RUN .venv/bin/python -c "from agent.rag.embeddings import build_embeddings; build_embeddings(); print('[build] embedding model cached into image')"
 
 # 服务默认监听（可被 compose / .env 覆盖）。
 # token 模式与密钥由部署侧注入，镜像里不放任何秘密。

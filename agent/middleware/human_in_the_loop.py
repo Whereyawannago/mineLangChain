@@ -21,8 +21,8 @@ def make_human_in_the_loop_middleware() -> HumanInTheLoopMiddleware:
             "slow_lookup": {
                 "allowed_decisions": ["approve", "edit", "reject"],
                 "description": (
-                    "slow_lookup 是一个演示用的慢速查询，"
-                    "会 sleep 5 次并推送进度。请确认是否执行。"
+                    "slow_lookup 将联网查询指定城市的实时天气与未来 3 天预报。"
+                    "请确认是否发起外部请求，或修改查询城市。"
                 ),
             },
         },
